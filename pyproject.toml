@@ -1,7 +1,7 @@
 [project]
 name = "govorilka"
 version = "0.1.1"
-description = "P2P voice and text chat for 1-4 people, no servers, no accounts"
+description = "P2P-чат с голосом и текстом для 1-4 человек, без серверов и аккаунтов"
 requires-python = ">=3.11"
 dependencies = [
     "aiortc>=1.9",
