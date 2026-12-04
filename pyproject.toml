@@ -1,9 +1,11 @@
 [project]
 name = "govorilka"
-version = "0.1.0"
+version = "0.1.1"
 description = "P2P voice and text chat for 1-4 people, no servers, no accounts"
 requires-python = ">=3.11"
-dependencies = []
+dependencies = [
+    "aiortc>=1.9",
+]
 
 [project.scripts]
 govorilka = "app.main:main"
