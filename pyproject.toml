@@ -1,0 +1,18 @@
+[project]
+name = "govorilka"
+version = "0.1.0"
+description = "P2P voice and text chat for 1-4 people, no servers, no accounts"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+govorilka = "app.main:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "pyinstaller>=6.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
