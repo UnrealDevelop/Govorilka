@@ -11,8 +11,9 @@ from core.swarm import Swarm
 
 
 class FakeHandle:
-    def __init__(self, peer_id):
+    def __init__(self, peer_id, room_id=None):
         self.peer_id = peer_id
+        self.room_id = room_id
         self.sent = []
 
     def send_raw(self, raw):
@@ -48,7 +49,9 @@ def test_broadcast_unknown_room_raises():
 def test_route_incoming_fans_out_to_others_only():
     book = RoomBook()
     room = book.create(is_host=True)
-    g1, g2, g3 = FakeHandle("g1"), FakeHandle("g2"), FakeHandle("g3")
+    g1, g2, g3 = (FakeHandle("g1", room.room_id),
+                  FakeHandle("g2", room.room_id),
+                  FakeHandle("g3", room.room_id))
     room.add_peer("g1", g1)
     room.add_peer("g2", g2)
     room.add_peer("g3", g3)
@@ -64,7 +67,7 @@ def test_route_incoming_fans_out_to_others_only():
 def test_route_incoming_ignores_garbage_and_wrong_room():
     book = RoomBook()
     room = book.create(is_host=True)
-    g1, g2 = FakeHandle("g1"), FakeHandle("g2")
+    g1, g2 = FakeHandle("g1", room.room_id), FakeHandle("g2", room.room_id)
     room.add_peer("g1", g1)
     room.add_peer("g2", g2)
     swarm = make_swarm(book)
