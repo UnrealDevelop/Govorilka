@@ -36,7 +36,7 @@ jobs:
       - name: Install dependencies
         run: uv sync --dev
       - name: Build executable
-        run: uv run pyinstaller --onefile app/main.py --name govorilka
+        run: uv run pyinstaller --onefile --noconsole app/main.py --name govorilka
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
