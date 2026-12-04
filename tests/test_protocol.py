@@ -1,5 +1,7 @@
 """Тесты протокола-конверта."""
 
+import json
+
 from core import protocol
 
 
@@ -20,9 +22,9 @@ def test_decode_rejects_garbage():
 
 
 def test_decode_rejects_wrong_version():
-    raw = protocol.encode("r1", protocol.TEXT, 1, {})
-    bad = raw.replace('"v":1', '"v":2')
-    assert protocol.decode(bad) is None
+    data = json.loads(protocol.encode("r1", protocol.TEXT, 1, {}))
+    data["v"] = 2
+    assert protocol.decode(json.dumps(data)) is None
 
 
 def test_decode_rejects_missing_fields():
