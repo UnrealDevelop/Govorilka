@@ -1,25 +1,24 @@
 """Govorilka — точка входа.
 
-Этап 0: пустое окно (tkinter — временно, PySide6 появится на этапе 3).
-tkinter импортируется лениво, чтобы тесты шли в headless-CI без графической
-библиотеки.
+Этап 1: окно хост/гость, обмен текстом между двумя процессами.
 """
 
 WINDOW_TITLE = "Govorilka"
 
 
 def build_window():
-    """Создаёт и возвращает главное окно. Импорт tkinter — ленивый."""
     import tkinter as tk
 
     window = tk.Tk()
     window.title(WINDOW_TITLE)
-    window.geometry("640x480")
+    window.geometry("760x620")
     return window
 
 
 def main():
-    build_window().mainloop()
+    from ui.window import run_app
+
+    run_app(build_window)
 
 
 if __name__ == "__main__":
