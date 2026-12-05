@@ -79,14 +79,16 @@ class Swarm:
         return self.speaker
 
     def _start_audio(self):
-        """Открывает звуковые устройства и запускает диагностику. Вызывается при 'connected'."""
+        """Открывает звук, печатает диагностику устройств и запускает периодический отчёт."""
         try:
-            self._mic_track().start()
-            self._speaker().start()
+            lines = self._mic_track().start() + self._speaker().start()
         except Exception as e:
             post(self.events, "error",
                  message=f"звуковое устройство не открылось: {e}")
             return
+        for line in lines:
+            post(self.events, "text", room_id=self._diag_room,
+                 peer_id="diag", text=line)
         if self._diag_task is None:
             self._diag_task = asyncio.get_running_loop().create_task(self._diag_loop())
 
@@ -102,16 +104,24 @@ class Swarm:
                 if self.mic is not None:
                     cap, cap_err = self.mic.capture_stats()
                     lvl = self.mic.capture_level()
+                    cap_active = self.mic.stream_active()
+                    mic_note = self.mic.last_error
                 else:
-                    cap, cap_err, lvl = -1, -1, 0.0
+                    cap, cap_err, lvl, cap_active, mic_note = -1, -1, 0.0, "?", ""
                 if self.speaker is not None:
                     rec, rlvl = self.speaker.stats()
+                    out_active = self.speaker.stream_active()
+                    out_note = self.speaker.last_error
                 else:
-                    rec, rlvl = -1, 0.0
+                    rec, rlvl, out_active, out_note = -1, 0.0, "?", ""
+                text = (f"диагностика: захват активен {cap_active} · кадров {cap} "
+                        f"(ошибок {cap_err}) · уровень {lvl:.2f} · вывод активен "
+                        f"{out_active} · от собеседника {rec} · громкость {rlvl:.2f}")
+                for note in (mic_note, out_note):
+                    if note:
+                        text += f" · ошибка: {note}"
                 post(self.events, "text", room_id=self._diag_room,
-                     peer_id="diag",
-                     text=(f"диагностика: захвачено кадров {cap} (ошибок {cap_err}) · "
-                           f"уровень {lvl:.2f} · от собеседника {rec} · громкость {rlvl:.2f}"))
+                     peer_id="diag", text=text)
         except asyncio.CancelledError:
             pass
         except Exception:
