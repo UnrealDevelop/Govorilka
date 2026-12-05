@@ -3,6 +3,10 @@
 Этап 1: окно хост/гость, обмен текстом между двумя процессами.
 """
 
+from core.crashlog import install
+
+install()
+
 WINDOW_TITLE = "Govorilka"
 
 
