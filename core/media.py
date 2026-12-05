@@ -20,6 +20,11 @@
 колбэки обёрнуты в try/except: исключения считаются и попадают в строку
 диагностики.
 
+Важно: буфер вывода outdata — это numpy-массив int16. Присваивать ему
+байты напрямую НЕЛЬЗЯ: numpy попытается превратить весь кусок байтов в
+одно число через int() и упадёт с ValueError. PCM кладётся через
+numpy.frombuffer.
+
 Модуль не открывает звуковые устройства при импорте: чистая логика
 (форматы, уровни, сведение) тестируется без звука, звук включается
 только вызовом start().
@@ -31,8 +36,7 @@ import sys
 from array import array
 
 import av
-import numpy  # noqa: F401 — PyInstaller не видит связку sounddevice→numpy,
-              # без явного импорта exe падает с "No module named 'numpy'"
+import numpy as np
 from aiortc.mediastreams import AudioStreamTrack, MediaStreamError
 
 SAMPLE_RATE = 48000
@@ -154,9 +158,9 @@ class MicTrack(AudioStreamTrack):
         return self.captured, self.capture_errors
 
     def stream_active(self):
-        """Активен ли поток захвата (False = PortAudio его остановил)."""
+        """True/False — состояние потока; None — поток ещё не открыт."""
         if self._stream is None:
-            return False
+            return None
         return bool(self._stream.active)
 
     # --- звуковая часть ---
@@ -167,33 +171,24 @@ class MicTrack(AudioStreamTrack):
         Ничего не делает, если уже открыт.
         """
         if self._stream is not None:
-            return ["захват уже открыт"]
+            return []
         import sounddevice as sd
-        info = []
-        try:
-            devs = sd.query_devices()
-            default_in = _default_index(sd, 0)
-            info.append(f"PortAudio видит устройств: {len(devs)}; "
-                        f"вход по умолчанию: #{default_in}")
-            for i, d in enumerate(devs):
-                if d["max_input_channels"] > 0:
-                    mark = " ← ПО УМОЛЧАНИЮ" if i == default_in else ""
-                    info.append(f"вход #{i}: {d['name']!r} "
-                                f"(каналов {d['max_input_channels']}, "
-                                f"{d['default_samplerate']:.0f} Гц){mark}")
-        except Exception as e:
-            info.append(f"перечисление входов не удалось: {e}")
         self._stream = sd.InputStream(
             samplerate=SAMPLE_RATE, channels=1, dtype="int16",
             blocksize=SAMPLES_PER_FRAME,
             callback=self._on_audio)
         st = self._stream
-        info.append(f"поток захвата: устройство #{st.device}, "
-                    f"{st.samplerate:.0f} Гц, active={st.active}")
+        info = [f"поток захвата: устройство #{st.device}, "
+                f"{st.samplerate:.0f} Гц, active={st.active}"]
         if not st.active:
             st.start()
             info.append(f"поток захвата запущен вручную: active={st.active}")
         return info
+
+    def restart(self):
+        """Переоткрывает поток захвата (используется сторожем диагностики)."""
+        self.stop()
+        return self.start()
 
     def _on_audio(self, indata, frames, time_info, status):
         try:
@@ -275,9 +270,9 @@ class Speaker:
         return self.received, self.level_last
 
     def stream_active(self):
-        """Активен ли поток вывода (False = PortAudio его остановил)."""
+        """True/False — состояние потока; None — поток ещё не открыт."""
         if self._stream is None:
-            return False
+            return None
         return bool(self._stream.active)
 
     def start(self):
@@ -286,32 +281,29 @@ class Speaker:
         Ничего не делает, если уже открыт.
         """
         if self._stream is not None:
-            return ["вывод уже открыт"]
+            return []
         import sounddevice as sd
-        info = []
-        try:
-            devs = sd.query_devices()
-            default_out = _default_index(sd, 1)
-            info.append(f"выход по умолчанию: #{default_out}")
-            for i, d in enumerate(devs):
-                if d["max_output_channels"] > 0:
-                    mark = " ← ПО УМОЛЧАНИЮ" if i == default_out else ""
-                    info.append(f"выход #{i}: {d['name']!r} "
-                                f"(каналов {d['max_output_channels']}, "
-                                f"{d['default_samplerate']:.0f} Гц){mark}")
-        except Exception as e:
-            info.append(f"перечисление выходов не удалось: {e}")
         self._stream = sd.OutputStream(
             samplerate=SAMPLE_RATE, channels=1, dtype="int16",
             blocksize=SAMPLES_PER_FRAME,
             callback=self._fill)
         st = self._stream
-        info.append(f"поток вывода: устройство #{st.device}, "
-                    f"{st.samplerate:.0f} Гц, active={st.active}")
+        info = [f"поток вывода: устройство #{st.device}, "
+                f"{st.samplerate:.0f} Гц, active={st.active}"]
         if not st.active:
             st.start()
             info.append(f"поток вывода запущен вручную: active={st.active}")
         return info
+
+    def restart(self):
+        """Переоткрывает поток вывода (используется сторожем диагностики)."""
+        if self._stream is not None:
+            try:
+                self._stream.stop()
+                self._stream.close()
+            finally:
+                self._stream = None
+        return self.start()
 
     def _fill(self, outdata, frames, time_info, status):
         try:
@@ -319,10 +311,13 @@ class Speaker:
                 data = self._pcm.get_nowait()
             except _queue.Empty:
                 data = silence()
-            n = min(len(data), len(outdata))
-            outdata[:n] = data[:n]
-            if n < len(outdata):
-                outdata[n:] = b"\x00" * (len(outdata) - n)
+            # outdata — numpy-массив (frames, каналы) int16. Байты в него
+            # присваивать напрямую нельзя: numpy попытается int(bytes).
+            samples = np.frombuffer(data, dtype="<i2")
+            out = np.zeros(frames, dtype="<i2")
+            take = min(frames, len(samples))
+            out[:take] = samples[:take]
+            outdata[:] = out.reshape(frames, outdata.shape[1])
             if status:
                 self.play_errors += 1
                 self.last_error = f"состояние PortAudio: {status}"
