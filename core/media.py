@@ -102,16 +102,20 @@ class MicTrack(AudioStreamTrack):
         self._frames = _queue.Queue(maxsize=QUEUE_LIMIT)
         self._muted = False
         self._stream = None   # sounddevice.InputStream, открывается в start()
+        self.level_last = 0.0  # уровень последнего захваченного кадра
 
     # --- чистая часть (без звуковых устройств) ---
 
     def set_muted(self, muted: bool):
         self._muted = bool(muted)
+        if self._muted:
+            self.level_last = 0.0
 
     def feed(self, data: bytes):
         """Колбэк PortAudio кладёт сюда PCM. Переполнение = выбрасываем старое."""
         if self._muted:
             return
+        self.level_last = frame_level(data)
         while True:
             try:
                 self._frames.put_nowait(data)
@@ -124,6 +128,10 @@ class MicTrack(AudioStreamTrack):
 
     def pending_frames(self) -> int:
         return self._frames.qsize()
+
+    def capture_level(self) -> float:
+        """Пиковый уровень последнего захваченного кадра (0..1)."""
+        return self.level_last
 
     # --- звуковая часть ---
 
@@ -170,6 +178,8 @@ class Speaker:
         self._stream = None
         self._track = None
         self._task = None
+        self.received = 0       # сколько кадров пришло от собеседника
+        self.level_last = 0.0   # уровень последнего принятого кадра
 
     def attach(self, track):
         """Подключает удалённый media-трек и запускает таск перекачки."""
@@ -184,7 +194,10 @@ class Speaker:
                 return  # трек закрыт — воспроизведение закончилось
             data = bytes(frame.planes[0])
             channels = len(frame.layout.channels) if frame.layout else 1
-            self._push(downmix_to_mono(data, channels))
+            mono = downmix_to_mono(data, channels)
+            self.received += 1
+            self.level_last = frame_level(mono)
+            self._push(mono)
 
     def _push(self, data: bytes):
         while True:
@@ -196,6 +209,10 @@ class Speaker:
                     self._pcm.get_nowait()
                 except _queue.Empty:
                     pass
+
+    def stats(self):
+        """(сколько кадров принято, уровень последнего) — для диагностики."""
+        return self.received, self.level_last
 
     def start(self):
         """Открывает воспроизведение. Ничего не делает, если уже открыт."""
