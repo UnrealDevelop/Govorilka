@@ -1,4 +1,4 @@
-"""Тесты тикетов: упаковка GOVORILKA1, отбраковка испорченных, совместимость."""
+"""Тесты тикетов: упаковка GOVORILKA, отбраковка испорченных, совместимость."""
 
 import json
 
@@ -16,8 +16,15 @@ ANSWER = {
 
 def test_packed_roundtrip():
     packed = encode_ticket(INVITATION)
-    assert packed.startswith("GOVORILKA1:")
+    assert packed.startswith("GOVORILKA:")
     assert decode_ticket(packed) == INVITATION
+
+
+def test_packed_contains_pack_version():
+    inner = unpack_ticket(encode_ticket(INVITATION))
+    assert inner["pack"] == 1
+    # "pack" добавляется при упаковке и не считается порчей остальных полей
+    assert inner["room_id"] == INVITATION["room_id"]
 
 
 def test_packed_is_multiline():
@@ -30,7 +37,6 @@ def test_packed_is_multiline():
 
 def test_survives_messenger_mangling():
     packed = encode_ticket(INVITATION)
-    # мессенджеры режут строки, добавляют пробелы и переносы — всё это терпимо
     mangled = packed.replace("\n", "  \n  ")
     assert decode_ticket(mangled) == INVITATION
     squeezed = packed.replace("\n", "")
@@ -39,12 +45,9 @@ def test_survives_messenger_mangling():
 
 def test_corruption_rejected():
     packed = encode_ticket(INVITATION)
-    # изменили один символ в теле
     bad = packed.replace("A", "B", 1)
     assert unpack_ticket(bad) is None
-    # отрезали хвост (выделено не целиком)
     assert unpack_ticket(packed[:len(packed) // 2]) is None
-    # подделали контрольную сумму
     head, check = packed.rsplit(":", 1)
     forged = head + ":" + ("X" if check != "X" else "Y")
     assert unpack_ticket(forged) is None
@@ -65,6 +68,8 @@ def test_validate_rejects_broken_fields():
     broken = dict(INVITATION, kind="x")
     assert decode_ticket(encode_ticket(broken)) is None
     broken = dict(INVITATION, v=2)
+    assert decode_ticket(encode_ticket(broken)) is None
+    broken = dict(INVITATION, pack=2)
     assert decode_ticket(encode_ticket(broken)) is None
     broken = dict(INVITATION, room_id="")
     assert decode_ticket(encode_ticket(broken)) is None
