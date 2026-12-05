@@ -29,6 +29,8 @@ numpy.frombuffer.
 качество звука) прибивает открытые потоки. Поэтому start() ловит свои
 исключения сам (поток остаётся «не открытым», а текст ошибки сохраняется),
 а сторож в Swarm перезапускает поток при любом состоянии, кроме активного.
+Системные входы Realtek (2 канала, 44100 Гц) с нашими 48 кГц/моно
+несовместимы — выбирать их не стоит.
 
 Модуль не открывает звуковые устройства при импорте: чистая логика
 (форматы, уровни, сведение) тестируется без звука, звук включается
@@ -140,6 +142,8 @@ class MicTrack(AudioStreamTrack):
         self.last_error = ""   # текст последней ошибки колбэка, если была
         self.open_error = ""   # текст последней ошибки открытия потока
         self.restarts = 0      # сколько раз поток перезапускался сторожем
+        self.recv_calls = 0    # сколько раз aiortc запросил кадр у трека
+        self.recv_frames = 0   # сколько раз в ответ ушёл живой кадр из очереди
 
     # --- чистая часть (без звуковых устройств) ---
 
@@ -177,6 +181,10 @@ class MicTrack(AudioStreamTrack):
     def capture_stats(self):
         """(сколько колбэков с кадрами, сколько проблем)."""
         return self.captured, self.capture_errors
+
+    def recv_stats(self):
+        """(запросов кадра от aiortc, отдано живых кадров) — для диагностики."""
+        return self.recv_calls, self.recv_frames
 
     def stream_active(self):
         """True/False — состояние потока; None — поток не открыт."""
@@ -244,12 +252,14 @@ class MicTrack(AudioStreamTrack):
         # Опрос очереди с короткой паузой: кадр приходит каждые 20 мс,
         # задержка незаметна. Блокирующее ожидание в отдельном потоке
         # запрещено — см. докстринг модуля.
+        self.recv_calls += 1
         while True:
             try:
                 data = self._frames.get_nowait()
             except _queue.Empty:
                 await asyncio.sleep(POLL_SECONDS)
                 continue
+            self.recv_frames += 1
             return make_frame(pad_frame(data))
 
 
@@ -269,10 +279,12 @@ class Speaker:
         self.last_error = ""    # текст последней ошибки колбэка, если была
         self.open_error = ""    # текст последней ошибки открытия потока
         self.restarts = 0       # сколько раз поток перезапускался сторожем
+        self.attached = False   # подключался ли приёмный трек вообще
 
     def attach(self, track):
         """Подключает удалённый media-трек и запускает таск перекачки."""
         self._track = track
+        self.attached = True
         self._task = asyncio.get_running_loop().create_task(self._pump())
 
     async def _pump(self):
