@@ -130,7 +130,7 @@ def run_app(build_window):
     def paste_into(entry):
         try:
             text = window.clipboard_get()
-        except tk.TkError if False else tk.TclError:
+        except tk.TkError:
             return  # в буфере нет текста — молча ничего не делаем
         entry.delete(0, "end")
         entry.insert(0, text)
