@@ -79,21 +79,19 @@ class Swarm:
         return self.speaker
 
     def _start_audio(self):
-        """Открывает звук, печатает диагностику устройств и запускает периодический отчёт."""
+        """Открывает звук и запускает диагностику. Вызывается при 'connected'."""
         try:
-            lines = self._mic_track().start() + self._speaker().start()
+            self._mic_track().start()
+            self._speaker().start()
         except Exception as e:
             post(self.events, "error",
                  message=f"звуковое устройство не открылось: {e}")
             return
-        for line in lines:
-            post(self.events, "text", room_id=self._diag_room,
-                 peer_id="diag", text=line)
         if self._diag_task is None:
             self._diag_task = asyncio.get_running_loop().create_task(self._diag_loop())
 
     async def _diag_loop(self):
-        """Раз в 2 секунды пишет в чат состояние аудио-конвейера."""
+        """Раз в 2 секунды: сторож уснувших потоков и отчёт о состоянии аудио."""
         try:
             while True:
                 await asyncio.sleep(DIAG_INTERVAL)
@@ -101,22 +99,35 @@ class Swarm:
                     continue
                 if self.book.get(self._diag_room) is None:
                     continue  # комната закрыта — диагностика не нужна
+                # сторож: уснувшие потоки переоткрываем
+                for obj, label in ((self.mic, "захвата"), (self.speaker, "вывода")):
+                    if obj is not None and obj.stream_active() is False:
+                        try:
+                            obj.restart()
+                            post(self.events, "text", room_id=self._diag_room,
+                                 peer_id="diag",
+                                 text=f"поток {label} уснул — перезапущен")
+                        except Exception as e:
+                            post(self.events, "error",
+                                 message=f"перезапуск потока {label} не удался: {e}")
                 if self.mic is not None:
                     cap, cap_err = self.mic.capture_stats()
                     lvl = self.mic.capture_level()
                     cap_active = self.mic.stream_active()
                     mic_note = self.mic.last_error
                 else:
-                    cap, cap_err, lvl, cap_active, mic_note = -1, -1, 0.0, "?", ""
+                    cap, cap_err, lvl, cap_active, mic_note = -1, -1, 0.0, None, ""
                 if self.speaker is not None:
                     rec, rlvl = self.speaker.stats()
                     out_active = self.speaker.stream_active()
                     out_note = self.speaker.last_error
+                    play_err = self.speaker.play_errors
                 else:
-                    rec, rlvl, out_active, out_note = -1, 0.0, "?", ""
+                    rec, rlvl, out_active, out_note, play_err = -1, 0.0, None, "", -1
                 text = (f"диагностика: захват активен {cap_active} · кадров {cap} "
                         f"(ошибок {cap_err}) · уровень {lvl:.2f} · вывод активен "
-                        f"{out_active} · от собеседника {rec} · громкость {rlvl:.2f}")
+                        f"{out_active} (ошибок вывода {play_err}) · от собеседника "
+                        f"{rec} · громкость {rlvl:.2f}")
                 for note in (mic_note, out_note):
                     if note:
                         text += f" · ошибка: {note}"
