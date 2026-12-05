@@ -1,21 +1,35 @@
 """Минимальный UI этапа 1 (tkinter; на этапе 3 заменяется на PySide6).
 
 UI не знает о WebRTC: шлёт команды в очередь и разбирает события.
+
+Особенности:
+- Тикеты длинные, поэтому показываются свёрнуто: короткое превью и кнопки
+  копирования/вставки. Полный текст хранится в переменных программы.
+- Кнопки копирования/вставки работают в любой раскладке. Дополнительно
+  Ctrl+C/Ctrl+V/Ctrl+X дублируются по кодам клавиш (Windows), чтобы
+  сочетания работали и в русской раскладке.
 """
 
-import asyncio
 import queue
 import threading
+import tkinter as tk
+from tkinter import scrolledtext, ttk
 
 from core.events import post
 from core.privacy import PrivacyLevel, ice_servers_for
 from core.rooms import RoomError
 from core.swarm import Swarm
-from core.tickets import TicketError, decode_ticket
+from core.tickets import decode_ticket
 
 DEFAULT_LEVEL = PrivacyLevel.RESTRICTED
+PREVIEW_LEN = 60
 
-MONO = ("Courier New", 9)
+
+def preview(text, limit=PREVIEW_LEN):
+    """Короткое читаемое превью длинного тикета."""
+    if len(text) <= limit:
+        return text
+    return f"{text[:limit]} … (всего {len(text)} символов)"
 
 
 class Logic:
@@ -77,7 +91,7 @@ class Logic:
                 self.swarm.broadcast(cmd["room_id"], cmd["text"])
             else:
                 post(self.events, "error", message=f"неизвестная команда: {kind}")
-        except (TicketError, RoomError, ValueError) as e:
+        except (RoomError, ValueError) as e:
             post(self.events, "error", message=str(e))
         except Exception as e:
             post(self.events, "error",
@@ -85,8 +99,7 @@ class Logic:
 
 
 def run_app(build_window):
-    import tkinter as tk
-    from tkinter import scrolledtext, ttk
+    import asyncio
 
     commands = queue.Queue()
     events = queue.Queue()
@@ -99,25 +112,40 @@ def run_app(build_window):
 
     room_ids = {"host": None, "guest": None}
     chats = {}  # room_id -> виджет чата
+    ticket_text = {"value": ""}   # полное приглашение хоста
+    answer_text = {"value": ""}   # полный ответ гостя
 
     host_frame = ttk.Frame(nb)
     guest_frame = ttk.Frame(nb)
     nb.add(host_frame, text="Хост")
     nb.add(guest_frame, text="Гость")
 
-    host_status = ttk.Label(host_frame, text="комната не создана")
-    host_status.pack(anchor="w", padx=6, pady=2)
-    inv_box = scrolledtext.ScrolledText(host_frame, height=9, font=MONO)
-    inv_box.pack(fill="x", padx=6, pady=4)
-    host_row1 = ttk.Frame(host_frame)
-    host_row1.pack(fill="x", padx=6)
-
-    def copy_from(widget):
-        text = widget.get("1.0", "end-1c").strip()
+    def copy_text(text, note=None):
         if text:
             window.clipboard_clear()
             window.clipboard_append(text)
+            if note:
+                note()
 
+    def paste_into(entry):
+        try:
+            text = window.clipboard_get()
+        except tk.TkError if False else tk.TclError:
+            return  # в буфере нет текста — молча ничего не делаем
+        entry.delete(0, "end")
+        entry.insert(0, text)
+
+    def set_preview(widget, text):
+        widget.config(state="normal")
+        widget.delete(0, "end")
+        widget.insert(0, preview(text))
+        widget.config(state="readonly")
+
+    # --- вкладка хоста ---
+    host_status = ttk.Label(host_frame, text="комната не создана")
+    host_status.pack(anchor="w", padx=6, pady=2)
+    host_row1 = ttk.Frame(host_frame)
+    host_row1.pack(fill="x", padx=6)
     ttk.Button(host_row1, text="Создать комнату",
                command=lambda: commands.put({"kind": "create_room"})).pack(side="left")
 
@@ -127,18 +155,32 @@ def run_app(build_window):
 
     ttk.Button(host_row1, text="Новое приглашение (ещё гостю)",
                command=new_invitation).pack(side="left", padx=4)
-    ttk.Button(host_row1, text="Скопировать приглашение",
-               command=lambda: copy_from(inv_box)).pack(side="left")
 
-    ttk.Label(host_frame, text="Ответ гостя (вставьте строку):").pack(anchor="w", padx=6, pady=(6, 0))
-    ans_entry = ttk.Entry(host_frame)
-    ans_entry.pack(fill="x", padx=6, pady=2)
+    ttk.Label(host_frame, text="Приглашение для гостя:").pack(anchor="w", padx=6, pady=(6, 0))
+    inv_row = ttk.Frame(host_frame)
+    inv_row.pack(fill="x", padx=6)
+    inv_preview = ttk.Entry(inv_row, state="readonly")
+    inv_preview.pack(side="left", fill="x", expand=True)
+    ttk.Button(inv_row, text="Скопировать приглашение",
+               command=lambda: copy_text(
+                   ticket_text["value"],
+                   note=lambda: host_status.config(
+                       text="приглашение скопировано — отправьте его гостю")),
+               ).pack(side="left", padx=4)
+
+    ttk.Label(host_frame, text="Ответ гостя:").pack(anchor="w", padx=6, pady=(6, 0))
+    ans_row = ttk.Frame(host_frame)
+    ans_row.pack(fill="x", padx=6)
+    ans_entry = ttk.Entry(ans_row)
+    ans_entry.pack(side="left", fill="x", expand=True)
+    ttk.Button(ans_row, text="Вставить ответ",
+               command=lambda: paste_into(ans_entry)).pack(side="left", padx=2)
 
     def add_answer():
         commands.put({"kind": "add_answer", "answer": ans_entry.get().strip()})
         ans_entry.delete(0, "end")
 
-    ttk.Button(host_frame, text="Принять ответ гостя", command=add_answer).pack(anchor="w", padx=6)
+    ttk.Button(ans_row, text="Принять ответ", command=add_answer).pack(side="left")
 
     host_chat = scrolledtext.ScrolledText(host_frame, height=10, state="disabled")
     host_chat.pack(fill="both", expand=True, padx=6, pady=4)
@@ -159,21 +201,32 @@ def run_app(build_window):
     # --- вкладка гостя ---
     guest_status = ttk.Label(guest_frame, text="приглашение не получено")
     guest_status.pack(anchor="w", padx=6, pady=2)
-    ttk.Label(guest_frame, text="Вставьте приглашение хоста:").pack(anchor="w", padx=6)
-    inv_entry = scrolledtext.ScrolledText(guest_frame, height=9, font=MONO)
-    inv_entry.pack(fill="x", padx=6, pady=4)
+    ttk.Label(guest_frame, text="Приглашение хоста:").pack(anchor="w", padx=6)
+    inv_row2 = ttk.Frame(guest_frame)
+    inv_row2.pack(fill="x", padx=6)
+    inv_entry = ttk.Entry(inv_row2)
+    inv_entry.pack(side="left", fill="x", expand=True)
+    ttk.Button(inv_row2, text="Вставить приглашение",
+               command=lambda: paste_into(inv_entry)).pack(side="left", padx=2)
 
     def connect():
         commands.put({"kind": "accept_invitation",
-                      "ticket": inv_entry.get("1.0", "end-1c").strip()})
+                      "ticket": inv_entry.get().strip()})
 
-    ttk.Button(guest_frame, text="Подключиться", command=connect).pack(anchor="w", padx=6)
+    ttk.Button(inv_row2, text="Подключиться", command=connect).pack(side="left")
 
-    ttk.Label(guest_frame, text="Ответ для хоста — верните эту строку хосту:").pack(anchor="w", padx=6, pady=(4, 0))
-    ans_box = scrolledtext.ScrolledText(guest_frame, height=9, font=MONO)
-    ans_box.pack(fill="x", padx=6, pady=4)
-    ttk.Button(guest_frame, text="Скопировать ответ",
-               command=lambda: copy_from(ans_box)).pack(anchor="w", padx=6)
+    ttk.Label(guest_frame,
+              text="Ответ для хоста — верните эту строку хосту:").pack(anchor="w", padx=6, pady=(6, 0))
+    ans_row2 = ttk.Frame(guest_frame)
+    ans_row2.pack(fill="x", padx=6)
+    ans_preview = ttk.Entry(ans_row2, state="readonly")
+    ans_preview.pack(side="left", fill="x", expand=True)
+    ttk.Button(ans_row2, text="Скопировать ответ",
+               command=lambda: copy_text(
+                   answer_text["value"],
+                   note=lambda: guest_status.config(
+                       text="ответ скопирован — верните эту строку хосту")),
+               ).pack(side="left", padx=4)
 
     guest_chat = scrolledtext.ScrolledText(guest_frame, height=10, state="disabled")
     guest_chat.pack(fill="both", expand=True, padx=6, pady=4)
@@ -205,16 +258,16 @@ def run_app(build_window):
                 if k == "invitation":
                     room_ids["host"] = ev["room_id"]
                     chats[ev["room_id"]] = host_chat
-                    inv_box.delete("1.0", "end")
-                    inv_box.insert("1.0", ev["ticket"])
+                    ticket_text["value"] = ev["ticket"]
+                    set_preview(inv_preview, ev["ticket"])
                     host_status.config(
                         text=f"комната {ev['room_id']} — отправьте приглашение гостю")
                 elif k == "answer_ticket":
                     if ev["room_id"]:
                         room_ids["guest"] = ev["room_id"]
                         chats[ev["room_id"]] = guest_chat
-                    ans_box.delete("1.0", "end")
-                    ans_box.insert("1.0", ev["answer"])
+                    answer_text["value"] = ev["answer"]
+                    set_preview(ans_preview, ev["answer"])
                     guest_status.config(text="ответ готов — верните эту строку хосту")
                 elif k == "status":
                     if ev.get("tab") == "host":
@@ -237,6 +290,24 @@ def run_app(build_window):
         except queue.Empty:
             pass
         window.after(100, poll)
+
+    # Ctrl+C/V/X по кодам клавиш: работает в любой раскладке (только Windows)
+    if window.tk.call("tk", "windowingsystem") == "win32":
+
+        def bind_layout_safe(widget):
+            def handler(event):
+                if not (event.state & 0x0004):  # без Ctrl — не наше
+                    return
+                action = {67: "<<Copy>>", 86: "<<Paste>>", 88: "<<Cut>>"}.get(event.keycode)
+                if action is None:
+                    return
+                widget.event_generate(action)
+                return "break"
+            widget.bind("<Control-KeyPress>", handler)
+
+        for w in (inv_preview, ans_entry, host_chat, host_entry,
+                  inv_entry, ans_preview, guest_chat, guest_entry):
+            bind_layout_safe(w)
 
     poll()
     window.mainloop()
