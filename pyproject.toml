@@ -1,10 +1,12 @@
 [project]
 name = "govorilka"
-version = "0.1.1"
+version = "0.2.0"
 description = "P2P-чат с голосом и текстом для 1-4 человек, без серверов и аккаунтов"
 requires-python = ">=3.11"
 dependencies = [
     "aiortc>=1.9",
+    "sounddevice>=0.4.6",
+    "av>=11",
 ]
 
 [project.scripts]
