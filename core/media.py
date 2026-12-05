@@ -32,6 +32,11 @@ numpy.frombuffer.
 Системные входы Realtek (2 канала, 44100 Гц) с нашими 48 кГц/моно
 несовместимы — выбирать их не стоит.
 
+Важно: каждый av.AudioFrame обязан нести pts и time_base — по ним aiortc
+ставит RTP-таймстампы. Кадр без pts убивает таск отправки после первого
+же кадра (снаружи это выглядит как «запросов трека 1 и всё»). Трек ведёт
+собственные часы: pts растёт на 960 сэмплов за кадр.
+
 Модуль не открывает звуковые устройства при импорте: чистая логика
 (форматы, уровни, сведение) тестируется без звука, звук включается
 только вызовом start().
@@ -41,6 +46,7 @@ import asyncio
 import queue as _queue
 import sys
 from array import array
+from fractions import Fraction
 
 import av
 import numpy as np
@@ -100,11 +106,18 @@ def downmix_to_mono(data: bytes, channels: int) -> bytes:
     return out.tobytes()
 
 
-def make_frame(data: bytes) -> av.AudioFrame:
-    """Собирает av.AudioFrame (s16, mono, 48 кГц, 960 сэмплов) из PCM-байтов."""
+def make_frame(data: bytes, pts: int | None = None) -> av.AudioFrame:
+    """Собирает av.AudioFrame (s16, mono, 48 кГц, 960 сэмплов) из PCM-байтов.
+
+    pts — временная метка кадра в сэмплах (обязательна для aiortc: без неё
+    кодер Opus роняет таск отправки после первого кадра).
+    """
     frame = av.AudioFrame(format="s16", layout="mono", samples=SAMPLES_PER_FRAME)
     frame.sample_rate = SAMPLE_RATE
     frame.planes[0].update(data)
+    if pts is not None:
+        frame.pts = pts
+        frame.time_base = Fraction(1, SAMPLE_RATE)
     return frame
 
 
@@ -144,6 +157,7 @@ class MicTrack(AudioStreamTrack):
         self.restarts = 0      # сколько раз поток перезапускался сторожем
         self.recv_calls = 0    # сколько раз aiortc запросил кадр у трека
         self.recv_frames = 0   # сколько раз в ответ ушёл живой кадр из очереди
+        self._pts = 0          # часы трека: сэмплы с начала передачи
 
     # --- чистая часть (без звуковых устройств) ---
 
@@ -260,141 +274,6 @@ class MicTrack(AudioStreamTrack):
                 await asyncio.sleep(POLL_SECONDS)
                 continue
             self.recv_frames += 1
-            return make_frame(pad_frame(data))
-
-
-class Speaker:
-    """Воспроизведение голоса собеседника: таск берёт кадры из удалённого
-    трека и кладёт PCM в очередь PortAudio."""
-
-    def __init__(self):
-        self._pcm = _queue.Queue(maxsize=QUEUE_LIMIT)
-        self._device = None   # индекс PortAudio или None (по умолчанию)
-        self._stream = None
-        self._track = None
-        self._task = None
-        self.received = 0       # сколько кадров пришло от собеседника
-        self.level_last = 0.0   # уровень последнего принятого кадра
-        self.play_errors = 0    # сколько проблем заметил PortAudio или колбэк
-        self.last_error = ""    # текст последней ошибки колбэка, если была
-        self.open_error = ""    # текст последней ошибки открытия потока
-        self.restarts = 0       # сколько раз поток перезапускался сторожем
-        self.attached = False   # подключался ли приёмный трек вообще
-
-    def attach(self, track):
-        """Подключает удалённый media-трек и запускает таск перекачки."""
-        self._track = track
-        self.attached = True
-        self._task = asyncio.get_running_loop().create_task(self._pump())
-
-    async def _pump(self):
-        while True:
-            try:
-                frame = await self._track.recv()
-            except MediaStreamError:
-                return  # трек закрыт — воспроизведение закончилось
-            data = bytes(frame.planes[0])
-            channels = len(frame.layout.channels) if frame.layout else 1
-            mono = downmix_to_mono(data, channels)
-            self.received += 1
-            self.level_last = frame_level(mono)
-            self._push(mono)
-
-    def _push(self, data: bytes):
-        while True:
-            try:
-                self._pcm.put_nowait(data)
-                return
-            except _queue.Full:
-                try:
-                    self._pcm.get_nowait()
-                except _queue.Empty:
-                    pass
-
-    def stats(self):
-        """(сколько кадров принято, уровень последнего) — для диагностики."""
-        return self.received, self.level_last
-
-    def set_device(self, index):
-        """Выбрать устройство вывода (индекс PortAudio) или None = по умолчанию."""
-        self._device = index
-
-    def stream_active(self):
-        """True/False — состояние потока; None — поток не открыт."""
-        if self._stream is None:
-            return None
-        return bool(self._stream.active)
-
-    def start(self):
-        """Открывает воспроизведение. Возвращает строки диагностики.
-
-        Если открыть не удалось, поток остаётся несозданным, а текст ошибки
-        сохраняется — сторож попробует снова. Ничего не делает, если уже открыт.
-        """
-        if self._stream is not None:
-            return []
-        import sounddevice as sd
-        info = []
-        try:
-            self._stream = sd.OutputStream(
-                samplerate=SAMPLE_RATE, channels=1, dtype="int16",
-                blocksize=SAMPLES_PER_FRAME, device=self._device,
-                callback=self._fill)
-            st = self._stream
-            info.append(f"поток вывода: устройство #{st.device}, "
-                        f"{st.samplerate:.0f} Гц, active={st.active}")
-            if not st.active:
-                st.start()
-                info.append(f"поток вывода запущен вручную: active={st.active}")
-            self.open_error = ""
-        except Exception as e:
-            self._stream = None
-            self.open_error = repr(e)
-            info.append(f"вывод открыть не удалось: {self.open_error}")
-        return info
-
-    def restart(self):
-        """Переоткрывает поток вывода (сторож или смена устройства)."""
-        self.restarts += 1
-        self.stop_stream()
-        return self.start()
-
-    def stop_stream(self):
-        """Закрывает только поток вывода; таск перекачки продолжает жить."""
-        if self._stream is not None:
-            try:
-                self._stream.stop()
-                self._stream.close()
-            finally:
-                self._stream = None
-
-    def _fill(self, outdata, frames, time_info, status):
-        try:
-            try:
-                data = self._pcm.get_nowait()
-            except _queue.Empty:
-                data = silence()
-            # outdata — numpy-массив (frames, каналы) int16. Байты в него
-            # присваивать напрямую нельзя: numpy попытается int(bytes).
-            samples = np.frombuffer(data, dtype="<i2")
-            out = np.zeros(frames, dtype="<i2")
-            take = min(frames, len(samples))
-            out[:take] = samples[:take]
-            outdata[:] = out.reshape(frames, outdata.shape[1])
-            if status:
-                self.play_errors += 1
-                self.last_error = f"состояние PortAudio: {status}"
-        except Exception as e:
-            self.play_errors += 1
-            self.last_error = repr(e)
-
-    def close(self):
-        if self._task is not None:
-            self._task.cancel()
-            self._task = None
-        if self._stream is not None:
-            try:
-                self._stream.stop()
-                self._stream.close()
-            finally:
-                self._stream = None
+            pts = self._pts
+            self._pts += SAMPLES_PER_FRAME
+            return make_frame(pad_frame(data), pts=pts)
