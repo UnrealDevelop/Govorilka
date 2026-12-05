@@ -25,6 +25,11 @@
 одно число через int() и упадёт с ValueError. PCM кладётся через
 numpy.frombuffer.
 
+Важно: у Bluetooth-гарнитур переключение профилей (микрофон/высокое
+качество звука) прибивает открытые потоки. Поэтому start() ловит свои
+исключения сам (поток остаётся «не открытым», а текст ошибки сохраняется),
+а сторож в Swarm перезапускает поток при любом состоянии, кроме активного.
+
 Модуль не открывает звуковые устройства при импорте: чистая логика
 (форматы, уровни, сведение) тестируется без звука, звук включается
 только вызовом start().
@@ -101,12 +106,21 @@ def make_frame(data: bytes) -> av.AudioFrame:
     return frame
 
 
-def _default_index(sd, side):
-    """Индекс устройства по умолчанию: 0 = вход, 1 = вывод."""
-    try:
-        return sd.default.device[side]
-    except Exception:
-        return sd.default.device
+def list_devices():
+    """Списки звуковых устройств: (входы, выходы).
+
+    Каждый элемент — (индекс PortAudio, имя для показа). Вызывается из
+    потока логики; звуковые устройства при этом не открываются.
+    """
+    import sounddevice as sd
+    inputs, outputs = [], []
+    for i, d in enumerate(sd.query_devices()):
+        name = f"#{i}: {d['name']}"
+        if d["max_input_channels"] > 0:
+            inputs.append((i, name))
+        if d["max_output_channels"] > 0:
+            outputs.append((i, name))
+    return inputs, outputs
 
 
 class MicTrack(AudioStreamTrack):
@@ -118,11 +132,14 @@ class MicTrack(AudioStreamTrack):
         super().__init__()
         self._frames = _queue.Queue(maxsize=QUEUE_LIMIT)
         self._muted = False
+        self._device = None   # индекс PortAudio или None (по умолчанию)
         self._stream = None   # sounddevice.InputStream, открывается в start()
         self.level_last = 0.0  # уровень последнего захваченного кадра
         self.captured = 0      # сколько колбэков принесли кадры
         self.capture_errors = 0  # сколько проблем заметил PortAudio или колбэк
         self.last_error = ""   # текст последней ошибки колбэка, если была
+        self.open_error = ""   # текст последней ошибки открытия потока
+        self.restarts = 0      # сколько раз поток перезапускался сторожем
 
     # --- чистая часть (без звуковых устройств) ---
 
@@ -130,6 +147,10 @@ class MicTrack(AudioStreamTrack):
         self._muted = bool(muted)
         if self._muted:
             self.level_last = 0.0
+
+    def set_device(self, index):
+        """Выбрать устройство захвата (индекс PortAudio) или None = по умолчанию."""
+        self._device = index
 
     def feed(self, data: bytes):
         """Колбэк PortAudio кладёт сюда PCM. Переполнение = выбрасываем старое."""
@@ -158,7 +179,7 @@ class MicTrack(AudioStreamTrack):
         return self.captured, self.capture_errors
 
     def stream_active(self):
-        """True/False — состояние потока; None — поток ещё не открыт."""
+        """True/False — состояние потока; None — поток не открыт."""
         if self._stream is None:
             return None
         return bool(self._stream.active)
@@ -168,25 +189,35 @@ class MicTrack(AudioStreamTrack):
     def start(self):
         """Открывает захват микрофона. Возвращает строки диагностики.
 
-        Ничего не делает, если уже открыт.
+        Если открыть не удалось, поток остаётся несозданным (None), а текст
+        ошибки сохраняется — сторож попробует снова. Ничего не делает,
+        если поток уже открыт.
         """
         if self._stream is not None:
             return []
         import sounddevice as sd
-        self._stream = sd.InputStream(
-            samplerate=SAMPLE_RATE, channels=1, dtype="int16",
-            blocksize=SAMPLES_PER_FRAME,
-            callback=self._on_audio)
-        st = self._stream
-        info = [f"поток захвата: устройство #{st.device}, "
-                f"{st.samplerate:.0f} Гц, active={st.active}"]
-        if not st.active:
-            st.start()
-            info.append(f"поток захвата запущен вручную: active={st.active}")
+        info = []
+        try:
+            self._stream = sd.InputStream(
+                samplerate=SAMPLE_RATE, channels=1, dtype="int16",
+                blocksize=SAMPLES_PER_FRAME, device=self._device,
+                callback=self._on_audio)
+            st = self._stream
+            info.append(f"поток захвата: устройство #{st.device}, "
+                        f"{st.samplerate:.0f} Гц, active={st.active}")
+            if not st.active:
+                st.start()
+                info.append(f"поток захвата запущен вручную: active={st.active}")
+            self.open_error = ""
+        except Exception as e:
+            self._stream = None
+            self.open_error = repr(e)
+            info.append(f"захват открыть не удалось: {self.open_error}")
         return info
 
     def restart(self):
-        """Переоткрывает поток захвата (используется сторожем диагностики)."""
+        """Переоткрывает поток захвата (сторож или смена устройства)."""
+        self.restarts += 1
         self.stop()
         return self.start()
 
@@ -228,6 +259,7 @@ class Speaker:
 
     def __init__(self):
         self._pcm = _queue.Queue(maxsize=QUEUE_LIMIT)
+        self._device = None   # индекс PortAudio или None (по умолчанию)
         self._stream = None
         self._track = None
         self._task = None
@@ -235,6 +267,8 @@ class Speaker:
         self.level_last = 0.0   # уровень последнего принятого кадра
         self.play_errors = 0    # сколько проблем заметил PortAudio или колбэк
         self.last_error = ""    # текст последней ошибки колбэка, если была
+        self.open_error = ""    # текст последней ошибки открытия потока
+        self.restarts = 0       # сколько раз поток перезапускался сторожем
 
     def attach(self, track):
         """Подключает удалённый media-трек и запускает таск перекачки."""
@@ -269,8 +303,12 @@ class Speaker:
         """(сколько кадров принято, уровень последнего) — для диагностики."""
         return self.received, self.level_last
 
+    def set_device(self, index):
+        """Выбрать устройство вывода (индекс PortAudio) или None = по умолчанию."""
+        self._device = index
+
     def stream_active(self):
-        """True/False — состояние потока; None — поток ещё не открыт."""
+        """True/False — состояние потока; None — поток не открыт."""
         if self._stream is None:
             return None
         return bool(self._stream.active)
@@ -278,32 +316,45 @@ class Speaker:
     def start(self):
         """Открывает воспроизведение. Возвращает строки диагностики.
 
-        Ничего не делает, если уже открыт.
+        Если открыть не удалось, поток остаётся несозданным, а текст ошибки
+        сохраняется — сторож попробует снова. Ничего не делает, если уже открыт.
         """
         if self._stream is not None:
             return []
         import sounddevice as sd
-        self._stream = sd.OutputStream(
-            samplerate=SAMPLE_RATE, channels=1, dtype="int16",
-            blocksize=SAMPLES_PER_FRAME,
-            callback=self._fill)
-        st = self._stream
-        info = [f"поток вывода: устройство #{st.device}, "
-                f"{st.samplerate:.0f} Гц, active={st.active}"]
-        if not st.active:
-            st.start()
-            info.append(f"поток вывода запущен вручную: active={st.active}")
+        info = []
+        try:
+            self._stream = sd.OutputStream(
+                samplerate=SAMPLE_RATE, channels=1, dtype="int16",
+                blocksize=SAMPLES_PER_FRAME, device=self._device,
+                callback=self._fill)
+            st = self._stream
+            info.append(f"поток вывода: устройство #{st.device}, "
+                        f"{st.samplerate:.0f} Гц, active={st.active}")
+            if not st.active:
+                st.start()
+                info.append(f"поток вывода запущен вручную: active={st.active}")
+            self.open_error = ""
+        except Exception as e:
+            self._stream = None
+            self.open_error = repr(e)
+            info.append(f"вывод открыть не удалось: {self.open_error}")
         return info
 
     def restart(self):
-        """Переоткрывает поток вывода (используется сторожем диагностики)."""
+        """Переоткрывает поток вывода (сторож или смена устройства)."""
+        self.restarts += 1
+        self.stop_stream()
+        return self.start()
+
+    def stop_stream(self):
+        """Закрывает только поток вывода; таск перекачки продолжает жить."""
         if self._stream is not None:
             try:
                 self._stream.stop()
                 self._stream.close()
             finally:
                 self._stream = None
-        return self.start()
 
     def _fill(self, outdata, frames, time_info, status):
         try:
