@@ -2,6 +2,11 @@
 
 UI и прикладной код НЕ работают с RTCPeerConnection напрямую.
 Все сетевые события публикуются в одну общую очередь для UI.
+
+Этап 2: к каждому соединению добавлен голос. Один MicTrack на программу
+(микрофон) добавляется в каждое соединение, один Speaker на программу
+воспроизводит входящий трек собеседника. Для 1-на-1 этого достаточно;
+микшер для 3-4 участников появится на этапе 4.
 """
 
 import asyncio
@@ -12,6 +17,7 @@ from aiortc import (RTCConfiguration, RTCIceServer, RTCPeerConnection,
                     RTCSessionDescription)
 
 from .events import post
+from .media import MicTrack, Speaker
 from .protocol import TEXT, decode, encode
 from .rooms import RoomBook, RoomError
 from .tickets import decode_ticket, encode_ticket
@@ -40,6 +46,10 @@ class Swarm:
         self.pending = {}
         self._seq = itertools.count(1)
         self.swarm_id = uuid.uuid4().hex[:12]
+        # аудио (этап 2): устройства открываются только при установке связи
+        self.mic = None
+        self.speaker = None
+        self._muted = False
 
     def _new_pc(self):
         servers = [
@@ -53,6 +63,32 @@ class Swarm:
         ]
         return RTCPeerConnection(RTCConfiguration(servers))
 
+    def _mic_track(self):
+        if self.mic is None:
+            self.mic = MicTrack()
+            self.mic.set_muted(self._muted)
+        return self.mic
+
+    def _speaker(self):
+        if self.speaker is None:
+            self.speaker = Speaker()
+        return self.speaker
+
+    def _start_audio(self):
+        """Открывает звуковые устройства. Вызывается при 'connected'."""
+        try:
+            self._mic_track().start()
+            self._speaker().start()
+        except Exception as e:
+            post(self.events, "error",
+                 message=f"звуковое устройство не открылось: {e}")
+
+    def set_muted(self, muted):
+        """Приглушить микрофон. Работает и до первого соединения."""
+        self._muted = bool(muted)
+        if self.mic is not None:
+            self.mic.set_muted(self._muted)
+
     async def create_room(self):
         return self.book.create(is_host=True).room_id
 
@@ -64,6 +100,7 @@ class Swarm:
         if not room.is_host:
             raise RoomError("приглашения создаёт только хост")
         pc = self._new_pc()
+        pc.addTrack(self._mic_track())
         inv_id = uuid.uuid4().hex[:12]
         handle = PeerHandle(peer_id=None, room_id=room_id, pc=pc)
         self._wire_pc(handle)
@@ -97,6 +134,7 @@ class Swarm:
         await pc.setRemoteDescription(
             RTCSessionDescription(sdp=t["offer"]["sdp"], type="offer")
         )
+        pc.addTrack(self._mic_track())
         answer = await pc.createAnswer()
         await pc.setLocalDescription(answer)
         return encode_ticket(
@@ -180,10 +218,19 @@ class Swarm:
             handle.channel = channel
             self._wire_channel(handle, channel)
 
+        @pc.on("track")
+        def _on_track(track):
+            if track.kind == "audio":
+                # На этапе 2 входящий аудиопоток один — подключаем к плееру.
+                # Микшер для нескольких гостей появится на этапе 4.
+                self._speaker().attach(track)
+
         @pc.on("connectionstatechange")
         def _on_state():
             post(self.events, "conn_state", room_id=handle.room_id,
                  peer_id=handle.peer_id, state=pc.connectionState)
+            if pc.connectionState == "connected":
+                self._start_audio()
 
     def _wire_channel(self, handle, channel):
         @channel.on("open")
