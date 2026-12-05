@@ -51,6 +51,15 @@ def test_make_frame_format():
     assert frame.sample_rate == 48000
 
 
+def test_make_frame_pts_advances():
+    """Регрессия: кадр без pts убивает таск отправки aiortc после первого кадра."""
+    first = make_frame(silence(), pts=0)
+    assert first.pts == 0
+    assert first.time_base is not None
+    second = make_frame(silence(), pts=SAMPLES_PER_FRAME)
+    assert second.pts == SAMPLES_PER_FRAME
+
+
 def test_mic_track_queue_drops_oldest():
     track = MicTrack()
     for _ in range(QUEUE_LIMIT + 10):
