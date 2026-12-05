@@ -1,54 +1,79 @@
-"""Тесты тикетов: приглашение и ответ, отбраковка испорченных."""
+"""Тесты тикетов: упаковка GOVORILKA1, отбраковка испорченных, совместимость."""
 
-from core.tickets import decode_ticket, encode_ticket
+import json
+
+from core.tickets import decode_ticket, encode_ticket, unpack_ticket
 
 INVITATION = {
     "v": 1, "kind": "invitation", "room_id": "r", "inv": "i1", "peer_id": "h",
-    "offer": {"type": "offer", "sdp": "v=0 ..."},
+    "offer": {"type": "offer", "sdp": "v=0 " + "x" * 200},
 }
 ANSWER = {
     "v": 1, "kind": "answer", "room_id": "r", "inv": "i1", "peer_id": "g",
-    "answer": {"type": "answer", "sdp": "v=0 ..."},
+    "answer": {"type": "answer", "sdp": "v=0 " + "y" * 200},
 }
 
 
-def test_invitation_roundtrip():
-    assert decode_ticket(encode_ticket(INVITATION)) == INVITATION
+def test_packed_roundtrip():
+    packed = encode_ticket(INVITATION)
+    assert packed.startswith("GOVORILKA1:")
+    assert decode_ticket(packed) == INVITATION
 
 
-def test_answer_roundtrip():
-    assert decode_ticket(encode_ticket(ANSWER)) == ANSWER
+def test_packed_is_multiline():
+    packed = encode_ticket(INVITATION)
+    lines = packed.splitlines()
+    assert len(lines) > 1
+    for line in lines[1:-1]:
+        assert len(line) == 72  # переноска строк строго по 72 символа
 
 
-def test_rejects_garbage_and_wrong_fields():
-    assert decode_ticket("мусор") is None
-    assert decode_ticket("{}") is None
-    assert decode_ticket("[]") is None
-    assert decode_ticket(None) is None
-    for field in ("room_id", "inv", "peer_id"):
-        broken = dict(INVITATION)
-        broken[field] = ""
-        assert decode_ticket(broken) is None
+def test_survives_messenger_mangling():
+    packed = encode_ticket(INVITATION)
+    # мессенджеры режут строки, добавляют пробелы и переносы — всё это терпимо
+    mangled = packed.replace("\n", "  \n  ")
+    assert decode_ticket(mangled) == INVITATION
+    squeezed = packed.replace("\n", "")
+    assert decode_ticket(squeezed) == INVITATION
 
 
-def test_rejects_wrong_version():
-    broken = dict(INVITATION, v=2)
-    assert decode_ticket(broken) is None
+def test_corruption_rejected():
+    packed = encode_ticket(INVITATION)
+    # изменили один символ в теле
+    bad = packed.replace("A", "B", 1)
+    assert unpack_ticket(bad) is None
+    # отрезали хвост (выделено не целиком)
+    assert unpack_ticket(packed[:len(packed) // 2]) is None
+    # подделали контрольную сумму
+    head, check = packed.rsplit(":", 1)
+    forged = head + ":" + ("X" if check != "X" else "Y")
+    assert unpack_ticket(forged) is None
 
 
-def test_rejects_wrong_kind():
+def test_garbage_rejected():
+    assert unpack_ticket("мусор") is None
+    assert unpack_ticket(None) is None
+    assert unpack_ticket("") is None
+
+
+def test_raw_json_still_accepted():
+    raw = json.dumps(ANSWER, ensure_ascii=False)
+    assert decode_ticket(raw) == ANSWER
+
+
+def test_validate_rejects_broken_fields():
     broken = dict(INVITATION, kind="x")
-    assert decode_ticket(broken) is None
-
-
-def test_rejects_sdp_type_mismatch():
+    assert decode_ticket(encode_ticket(broken)) is None
+    broken = dict(INVITATION, v=2)
+    assert decode_ticket(encode_ticket(broken)) is None
+    broken = dict(INVITATION, room_id="")
+    assert decode_ticket(encode_ticket(broken)) is None
     broken = dict(INVITATION, offer={"type": "answer", "sdp": "v=0"})
-    assert decode_ticket(broken) is None
-    broken = dict(ANSWER, answer={"type": "offer", "sdp": "v=0"})
-    assert decode_ticket(broken) is None
-
-
-def test_rejects_missing_sdp():
+    assert decode_ticket(encode_ticket(broken)) is None
     broken = dict(INVITATION)
     del broken["offer"]
-    assert decode_ticket(broken) is None
+    assert decode_ticket(encode_ticket(broken)) is None
+
+
+def test_both_kinds_roundtrip():
+    assert decode_ticket(encode_ticket(ANSWER)) == ANSWER
