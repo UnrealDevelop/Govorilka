@@ -13,6 +13,11 @@
 Модуль не открывает звуковые устройства при импорте: чистая логика
 (форматы, уровни, сведение) тестируется без звука, звук включается
 только вызовом start().
+
+Важно для сборки: numpy импортируется на верхнем уровне ДОСТУПНОГО модуля
+затемнённо sounddevice'ом. PyInstaller анализирует только статические
+импорты и не видит эту связку — без явного импорта exe падает с
+"No module named 'numpy'" при первом открытии звука.
 """
 
 import asyncio
@@ -22,6 +27,7 @@ from array import array
 from concurrent.futures import ThreadPoolExecutor
 
 import av
+import numpy  # noqa: F401 — см. «Важно для сборки» выше
 from aiortc.mediastreams import AudioStreamTrack, MediaStreamError
 
 SAMPLE_RATE = 48000
@@ -142,7 +148,7 @@ class MicTrack(AudioStreamTrack):
                 self._stream = None
 
     async def recv(self):
-        # Метроном — часы PortAudio: recv блокируется до появления кадра.
+        # recv блокируется до появления кадра из очереди захвата.
         # Если захват не запущен, отправитель просто ждёт — это нормально.
         loop = asyncio.get_running_loop()
         data = await loop.run_in_executor(_EXECUTOR, self._frames.get)
