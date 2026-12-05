@@ -16,6 +16,7 @@ import uuid
 from aiortc import (RTCConfiguration, RTCIceServer, RTCPeerConnection,
                     RTCSessionDescription)
 
+from .crashlog import log_exception
 from .events import post
 from .media import MicTrack, Speaker
 from .protocol import TEXT, decode, encode
@@ -23,6 +24,7 @@ from .rooms import RoomBook, RoomError
 from .tickets import decode_ticket, encode_ticket
 
 CHANNEL_NAME = "govorilka"
+DIAG_INTERVAL = 2.0  # период диагностических сообщений, секунды
 
 
 class PeerHandle:
@@ -50,6 +52,8 @@ class Swarm:
         self.mic = None
         self.speaker = None
         self._muted = False
+        self._diag_task = None
+        self._diag_room = None
 
     def _new_pc(self):
         servers = [
@@ -75,13 +79,39 @@ class Swarm:
         return self.speaker
 
     def _start_audio(self):
-        """Открывает звуковые устройства. Вызывается при 'connected'."""
+        """Открывает звуковые устройства и запускает диагностику. Вызывается при 'connected'."""
         try:
             self._mic_track().start()
             self._speaker().start()
         except Exception as e:
             post(self.events, "error",
                  message=f"звуковое устройство не открылось: {e}")
+            return
+        if self._diag_task is None:
+            self._diag_task = asyncio.get_running_loop().create_task(self._diag_loop())
+
+    async def _diag_loop(self):
+        """Раз в 2 секунды пишет в чат уровень микрофона и счётчик принятых кадров."""
+        try:
+            while True:
+                await asyncio.sleep(DIAG_INTERVAL)
+                if self._diag_room is None:
+                    continue
+                if self.book.get(self._diag_room) is None:
+                    continue  # комната закрыта — диагностика не нужна
+                cap = self.mic.capture_level() if self.mic else -1.0
+                if self.speaker is not None:
+                    rec, lvl = self.speaker.stats()
+                else:
+                    rec, lvl = -1, 0.0
+                post(self.events, "text", room_id=self._diag_room,
+                     peer_id="diag",
+                     text=(f"диагностика: микрофон {cap:.2f} · "
+                           f"кадров от собеседника {rec} · их громкость {lvl:.2f}"))
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            log_exception(context="Диагностика аудио остановлена")
 
     def set_muted(self, muted):
         """Приглушить микрофон. Работает и до первого соединения."""
@@ -180,6 +210,10 @@ class Swarm:
         room = self.book.get(room_id)
         if room is None:
             raise RoomError(f"комната {room_id} не найдена")
+        if self._diag_task is not None:
+            self._diag_task.cancel()
+            self._diag_task = None
+            self._diag_room = None
         handles = list(room.peers.values()) + [
             h for h in self.pending.values() if h.room_id == room_id
         ]
@@ -230,6 +264,7 @@ class Swarm:
             post(self.events, "conn_state", room_id=handle.room_id,
                  peer_id=handle.peer_id, state=pc.connectionState)
             if pc.connectionState == "connected":
+                self._diag_room = handle.room_id
                 self._start_audio()
 
     def _wire_channel(self, handle, channel):
