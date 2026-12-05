@@ -15,6 +15,11 @@
 завершиться после закрытия окна (Python ждёт такие потоки на выходе) —
 в Диспетчере задач висели бы процессы govorilka.exe.
 
+Важно: исключение внутри колбэка PortAudio sounddevice печатает в stderr
+(в exe без консоли его не видно) и МОЛЧА останавливает поток. Поэтому
+колбэки обёрнуты в try/except: исключения считаются и попадают в строку
+диагностики.
+
 Модуль не открывает звуковые устройства при импорте: чистая логика
 (форматы, уровни, сведение) тестируется без звука, звук включается
 только вызовом start().
@@ -92,6 +97,14 @@ def make_frame(data: bytes) -> av.AudioFrame:
     return frame
 
 
+def _default_index(sd, side):
+    """Индекс устройства по умолчанию: 0 = вход, 1 = вывод."""
+    try:
+        return sd.default.device[side]
+    except Exception:
+        return sd.default.device
+
+
 class MicTrack(AudioStreamTrack):
     """Медиа-трек микрофона: отдаёт aiortc кадры из очереди захвата."""
 
@@ -104,7 +117,8 @@ class MicTrack(AudioStreamTrack):
         self._stream = None   # sounddevice.InputStream, открывается в start()
         self.level_last = 0.0  # уровень последнего захваченного кадра
         self.captured = 0      # сколько колбэков принесли кадры
-        self.capture_errors = 0  # сколько раз PortAudio сообщил о проблеме
+        self.capture_errors = 0  # сколько проблем заметил PortAudio или колбэк
+        self.last_error = ""   # текст последней ошибки колбэка, если была
 
     # --- чистая часть (без звуковых устройств) ---
 
@@ -136,26 +150,61 @@ class MicTrack(AudioStreamTrack):
         return self.level_last
 
     def capture_stats(self):
-        """(сколько колбэков с кадрами, сколько проблем сообщил PortAudio)."""
+        """(сколько колбэков с кадрами, сколько проблем)."""
         return self.captured, self.capture_errors
+
+    def stream_active(self):
+        """Активен ли поток захвата (False = PortAudio его остановил)."""
+        if self._stream is None:
+            return False
+        return bool(self._stream.active)
 
     # --- звуковая часть ---
 
     def start(self):
-        """Открывает захват микрофона. Ничего не делает, если уже открыт."""
+        """Открывает захват микрофона. Возвращает строки диагностики.
+
+        Ничего не делает, если уже открыт.
+        """
         if self._stream is not None:
-            return
+            return ["захват уже открыт"]
         import sounddevice as sd
+        info = []
+        try:
+            devs = sd.query_devices()
+            default_in = _default_index(sd, 0)
+            info.append(f"PortAudio видит устройств: {len(devs)}; "
+                        f"вход по умолчанию: #{default_in}")
+            for i, d in enumerate(devs):
+                if d["max_input_channels"] > 0:
+                    mark = " ← ПО УМОЛЧАНИЮ" if i == default_in else ""
+                    info.append(f"вход #{i}: {d['name']!r} "
+                                f"(каналов {d['max_input_channels']}, "
+                                f"{d['default_samplerate']:.0f} Гц){mark}")
+        except Exception as e:
+            info.append(f"перечисление входов не удалось: {e}")
         self._stream = sd.InputStream(
             samplerate=SAMPLE_RATE, channels=1, dtype="int16",
             blocksize=SAMPLES_PER_FRAME,
             callback=self._on_audio)
+        st = self._stream
+        info.append(f"поток захвата: устройство #{st.device}, "
+                    f"{st.samplerate:.0f} Гц, active={st.active}")
+        if not st.active:
+            st.start()
+            info.append(f"поток захвата запущен вручную: active={st.active}")
+        return info
 
     def _on_audio(self, indata, frames, time_info, status):
-        self.captured += 1
-        if status:
+        try:
+            self.captured += 1
+            if status:
+                self.capture_errors += 1
+                self.last_error = f"состояние PortAudio: {status}"
+            self.feed(bytes(indata))
+        except Exception as e:
             self.capture_errors += 1
-        self.feed(bytes(indata))
+            self.last_error = repr(e)
 
     def stop(self):
         if self._stream is not None:
@@ -189,6 +238,8 @@ class Speaker:
         self._task = None
         self.received = 0       # сколько кадров пришло от собеседника
         self.level_last = 0.0   # уровень последнего принятого кадра
+        self.play_errors = 0    # сколько проблем заметил PortAudio или колбэк
+        self.last_error = ""    # текст последней ошибки колбэка, если была
 
     def attach(self, track):
         """Подключает удалённый media-трек и запускает таск перекачки."""
@@ -223,25 +274,61 @@ class Speaker:
         """(сколько кадров принято, уровень последнего) — для диагностики."""
         return self.received, self.level_last
 
+    def stream_active(self):
+        """Активен ли поток вывода (False = PortAudio его остановил)."""
+        if self._stream is None:
+            return False
+        return bool(self._stream.active)
+
     def start(self):
-        """Открывает воспроизведение. Ничего не делает, если уже открыт."""
+        """Открывает воспроизведение. Возвращает строки диагностики.
+
+        Ничего не делает, если уже открыт.
+        """
         if self._stream is not None:
-            return
+            return ["вывод уже открыт"]
         import sounddevice as sd
+        info = []
+        try:
+            devs = sd.query_devices()
+            default_out = _default_index(sd, 1)
+            info.append(f"выход по умолчанию: #{default_out}")
+            for i, d in enumerate(devs):
+                if d["max_output_channels"] > 0:
+                    mark = " ← ПО УМОЛЧАНИЮ" if i == default_out else ""
+                    info.append(f"выход #{i}: {d['name']!r} "
+                                f"(каналов {d['max_output_channels']}, "
+                                f"{d['default_samplerate']:.0f} Гц){mark}")
+        except Exception as e:
+            info.append(f"перечисление выходов не удалось: {e}")
         self._stream = sd.OutputStream(
             samplerate=SAMPLE_RATE, channels=1, dtype="int16",
             blocksize=SAMPLES_PER_FRAME,
             callback=self._fill)
+        st = self._stream
+        info.append(f"поток вывода: устройство #{st.device}, "
+                    f"{st.samplerate:.0f} Гц, active={st.active}")
+        if not st.active:
+            st.start()
+            info.append(f"поток вывода запущен вручную: active={st.active}")
+        return info
 
     def _fill(self, outdata, frames, time_info, status):
         try:
-            data = self._pcm.get_nowait()
-        except _queue.Empty:
-            data = silence()
-        n = min(len(data), len(outdata))
-        outdata[:n] = data[:n]
-        if n < len(outdata):
-            outdata[n:] = b"\x00" * (len(outdata) - n)
+            try:
+                data = self._pcm.get_nowait()
+            except _queue.Empty:
+                data = silence()
+            n = min(len(data), len(outdata))
+            outdata[:n] = data[:n]
+            if n < len(outdata):
+                outdata[n:] = b"\x00" * (len(outdata) - n)
+            if status:
+                self.play_errors += 1
+                self.last_error = f"состояние PortAudio: {status}"
+        except Exception as e:
+            self.play_errors += 1
+            self.last_error = repr(e)
 
     def close(self):
         if self._task is not None:
