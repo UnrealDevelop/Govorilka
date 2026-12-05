@@ -1,8 +1,10 @@
-"""Тесты аудио-конвейера: только чистая логика, без звуковых устройств."""
+"""Тесты аудио-конвейера: чистая логика и буфер вывода, без звуковых устройств."""
+
+import numpy as np
 
 from core.media import (FRAME_BYTES, QUEUE_LIMIT, SAMPLES_PER_FRAME,
-                        MicTrack, downmix_to_mono, frame_level, make_frame,
-                        pad_frame, silence)
+                        MicTrack, Speaker, downmix_to_mono, frame_level,
+                        make_frame, pad_frame, silence)
 
 I16 = lambda x: x.to_bytes(2, "little", signed=True)
 
@@ -62,3 +64,20 @@ def test_mic_track_mute_ignores_audio():
     track.feed(silence())
     assert track.pending_frames() == 0
     assert track._muted is True
+
+
+def test_speaker_fill_writes_pcm():
+    """Регрессия: bytes в numpy-буфер писать напрямую нельзя — только через frombuffer."""
+    sp = Speaker()
+    out = np.zeros((SAMPLES_PER_FRAME, 1), dtype=np.int16)
+    sp._push(I16(1000) * SAMPLES_PER_FRAME)
+    sp._fill(out, SAMPLES_PER_FRAME, None, None)
+    assert out[0, 0] == 1000
+    assert out[-1, 0] == 1000
+
+
+def test_speaker_fill_silence_when_queue_empty():
+    sp = Speaker()
+    out = np.ones((SAMPLES_PER_FRAME, 1), dtype=np.int16)
+    sp._fill(out, SAMPLES_PER_FRAME, None, None)
+    assert not out.any()
