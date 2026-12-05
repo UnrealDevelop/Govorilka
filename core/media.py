@@ -1,0 +1,217 @@
+"""Аудио-конвейер этапа 2: захват микрофона и воспроизведение голоса.
+
+Параметры по спецификации: 48 кГц, моно, кадр 20 мс. Джиттер-буфер, гейт
+тишины и PLC НЕ пишутся сами — они внутри aiortc.
+
+Формат PCM внутри программы: int16 (s16), little-endian, 1 канал, 48 кГц.
+Кадр = 20 мс = 960 сэмплов = 1920 байта.
+
+Захват: колбэк PortAudio (sounddevice) пишет PCM в очередь. Трек читает
+очередь и отдаёт кадры aiortc. Если очередь переполняется (компьютер
+тормозит), самые старые кадры выбрасываются — задержка не растёт.
+
+Модуль не открывает звуковые устройства при импорте: чистая логика
+(форматы, уровни, сведение) тестируется без звука, звук включается
+только вызовом start().
+"""
+
+import asyncio
+import queue as _queue
+import sys
+from array import array
+from concurrent.futures import ThreadPoolExecutor
+
+import av
+from aiortc.mediastreams import AudioStreamTrack, MediaStreamError
+
+SAMPLE_RATE = 48000
+SAMPLES_PER_FRAME = 960          # 20 мс при 48 кГц
+FRAME_BYTES = SAMPLES_PER_FRAME * 2   # int16 = 2 байта на сэмпл
+
+# Сколько кадров может лежать в очереди: 25 кадров = 0,5 секунды.
+QUEUE_LIMIT = 25
+
+_EXECUTOR = ThreadPoolExecutor(max_workers=1)
+
+
+def silence() -> bytes:
+    """Кадр тишины в основном формате программы."""
+    return b"\x00" * FRAME_BYTES
+
+
+def frame_level(data: bytes) -> float:
+    """Пиковый уровень PCM-кадра: 0.0 = тишина, 1.0 = максимальная громкость."""
+    if len(data) < 2:
+        return 0.0
+    n = len(data) // 2
+    samples = array("h", data[: n * 2])
+    if sys.byteorder == "big":
+        samples.byteswap()
+    peak = max(abs(s) for s in samples)
+    return peak / 32768.0
+
+
+def pad_frame(data: bytes) -> bytes:
+    """Дотягивает кусок PCM до полного кадра тишиной (короткий хвост в конце)."""
+    if len(data) >= FRAME_BYTES:
+        return data[:FRAME_BYTES]
+    return data + b"\x00" * (FRAME_BYTES - len(data))
+
+
+def downmix_to_mono(data: bytes, channels: int) -> bytes:
+    """Сводит многоканальный PCM (int16, чередование каналов) в моно.
+
+    Удалённая сторона после декодирования Opus присылает стерео —
+    плеер работает в моно, поэтому каналы усредняются.
+    """
+    if channels <= 1:
+        return data
+    frames = len(data) // (2 * channels)
+    out = array("h", bytes(2 * frames))
+    for i in range(frames):
+        total = 0
+        for c in range(channels):
+            pos = (i * channels + c) * 2
+            total += int.from_bytes(data[pos:pos + 2], "little", signed=True)
+        out[i] = total // channels
+    return out.tobytes()
+
+
+def make_frame(data: bytes) -> av.AudioFrame:
+    """Собирает av.AudioFrame (s16, mono, 48 кГц, 960 сэмплов) из PCM-байтов."""
+    frame = av.AudioFrame(format="s16", layout="mono", samples=SAMPLES_PER_FRAME)
+    frame.sample_rate = SAMPLE_RATE
+    frame.planes[0].update(data)
+    return frame
+
+
+class MicTrack(AudioStreamTrack):
+    """Медиа-трек микрофона: отдаёт aiortc кадры из очереди захвата."""
+
+    kind = "audio"
+
+    def __init__(self):
+        super().__init__()
+        self._frames = _queue.Queue(maxsize=QUEUE_LIMIT)
+        self._muted = False
+        self._stream = None   # sounddevice.InputStream, открывается в start()
+
+    # --- чистая часть (без звуковых устройств) ---
+
+    def set_muted(self, muted: bool):
+        self._muted = bool(muted)
+
+    def feed(self, data: bytes):
+        """Колбэк PortAudio кладёт сюда PCM. Переполнение = выбрасываем старое."""
+        if self._muted:
+            return
+        while True:
+            try:
+                self._frames.put_nowait(data)
+                return
+            except _queue.Full:
+                try:
+                    self._frames.get_nowait()   # старейший кадр — за борт
+                except _queue.Empty:
+                    pass
+
+    def pending_frames(self) -> int:
+        return self._frames.qsize()
+
+    # --- звуковая часть ---
+
+    def start(self):
+        """Открывает захват микрофона. Ничего не делает, если уже открыт."""
+        if self._stream is not None:
+            return
+        import sounddevice as sd
+        self._stream = sd.InputStream(
+            samplerate=SAMPLE_RATE, channels=1, dtype="int16",
+            blocksize=SAMPLES_PER_FRAME,
+            callback=self._on_audio)
+
+    def _on_audio(self, indata, frames, time_info, status):
+        self.feed(bytes(indata))
+
+    def stop(self):
+        if self._stream is not None:
+            try:
+                self._stream.stop()
+                self._stream.close()
+            finally:
+                self._stream = None
+
+    async def recv(self):
+        # Метроном — часы PortAudio: recv блокируется до появления кадра.
+        # Если захват не запущен, отправитель просто ждёт — это нормально.
+        loop = asyncio.get_running_loop()
+        data = await loop.run_in_executor(_EXECUTOR, self._frames.get)
+        return make_frame(pad_frame(data))
+
+
+class Speaker:
+    """Воспроизведение голоса собеседника: таск берёт кадры из удалённого
+    трека и кладёт PCM в очередь PortAudio."""
+
+    def __init__(self):
+        self._pcm = _queue.Queue(maxsize=QUEUE_LIMIT)
+        self._stream = None
+        self._track = None
+        self._task = None
+
+    def attach(self, track):
+        """Подключает удалённый media-трек и запускает таск перекачки."""
+        self._track = track
+        self._task = asyncio.get_running_loop().create_task(self._pump())
+
+    async def _pump(self):
+        while True:
+            try:
+                frame = await self._track.recv()
+            except MediaStreamError:
+                return  # трек закрыт — воспроизведение закончилось
+            data = bytes(frame.planes[0])
+            channels = len(frame.layout.channels) if frame.layout else 1
+            self._push(downmix_to_mono(data, channels))
+
+    def _push(self, data: bytes):
+        while True:
+            try:
+                self._pcm.put_nowait(data)
+                return
+            except _queue.Full:
+                try:
+                    self._pcm.get_nowait()
+                except _queue.Empty:
+                    pass
+
+    def start(self):
+        """Открывает воспроизведение. Ничего не делает, если уже открыт."""
+        if self._stream is not None:
+            return
+        import sounddevice as sd
+        self._stream = sd.OutputStream(
+            samplerate=SAMPLE_RATE, channels=1, dtype="int16",
+            blocksize=SAMPLES_PER_FRAME,
+            callback=self._fill)
+
+    def _fill(self, outdata, frames, time_info, status):
+        try:
+            data = self._pcm.get_nowait()
+        except _queue.Empty:
+            data = silence()
+        n = min(len(data), len(outdata))
+        outdata[:n] = data[:n]
+        if n < len(outdata):
+            outdata[n:] = b"\x00" * (len(outdata) - n)
+
+    def close(self):
+        if self._task is not None:
+            self._task.cancel()
+            self._task = None
+        if self._stream is not None:
+            try:
+                self._stream.stop()
+                self._stream.close()
+            finally:
+                self._stream = None
