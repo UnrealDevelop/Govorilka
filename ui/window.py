@@ -9,7 +9,7 @@ UI не знает о WebRTC: шлёт команды в очередь и ра�
   Ctrl+C/Ctrl+V/Ctrl+X дублируются по кодам клавиш (Windows), чтобы
   сочетания работали и в русской раскладке.
 """
-
+import asyncio
 import queue
 import threading
 import tkinter as tk
