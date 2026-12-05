@@ -7,6 +7,16 @@ UI и прикладной код НЕ работают с RTCPeerConnection н�
 (микрофон) добавляется в каждое соединение, один Speaker на программу
 воспроизводит входящий трек собеседника. Для 1-на-1 этого достаточно;
 микшер для 3-4 участников появится на этапе 4.
+
+Сторож аудио: Bluetooth-гарнитуры переключают профили и прибивают
+открытые потоки, поэтому диагностика каждые 2 секунды проверяет оба
+потока и переоткрывает любой, чьё состояние не «активен». Если микрофон
+не поднимается два цикла подряд — переупорядочивание: закрыть вывод,
+поднять захват, заново открыть вывод (гонка профилей часто снимается
+именно порядком открытия).
+
+Ручной выбор устройств: индексы PortAudio хранятся в Swarm; смена
+устройства переоткрывает соответствующий поток немедленно.
 """
 
 import asyncio
@@ -40,7 +50,8 @@ class PeerHandle:
 
 
 class Swarm:
-    def __init__(self, ice_servers, events, book=None):
+    def __init__(self, ice_servers, events, book=None,
+                 in_device=None, out_device=None):
         self.ice_servers = ice_servers
         self.events = events
         self.book = book if book is not None else RoomBook()
@@ -54,6 +65,10 @@ class Swarm:
         self._muted = False
         self._diag_task = None
         self._diag_room = None
+        self._mic_fail_streak = 0
+        self._audio_started = False
+        self.in_device = in_device
+        self.out_device = out_device
 
     def _new_pc(self):
         servers = [
@@ -71,27 +86,54 @@ class Swarm:
         if self.mic is None:
             self.mic = MicTrack()
             self.mic.set_muted(self._muted)
+            self.mic.set_device(self.in_device)
         return self.mic
 
     def _speaker(self):
         if self.speaker is None:
             self.speaker = Speaker()
+            self.speaker.set_device(self.out_device)
         return self.speaker
+
+    def _post_diag(self, text):
+        if self._diag_room is not None:
+            post(self.events, "text", room_id=self._diag_room,
+                 peer_id="diag", text=text)
 
     def _start_audio(self):
         """Открывает звук и запускает диагностику. Вызывается при 'connected'."""
         try:
-            self._mic_track().start()
-            self._speaker().start()
+            for line in self._mic_track().start() + self._speaker().start():
+                self._post_diag(line)
         except Exception as e:
             post(self.events, "error",
                  message=f"звуковое устройство не открылось: {e}")
             return
+        self._audio_started = True
         if self._diag_task is None:
             self._diag_task = asyncio.get_running_loop().create_task(self._diag_loop())
 
+    def set_devices(self, in_device, out_device):
+        """Смена устройств: мгновенно переоткрывает потоки, если звук уже открыт."""
+        self.in_device = in_device
+        self.out_device = out_device
+        if not self._audio_started:
+            return  # устройства применятся при первом 'connected'
+        try:
+            if self.mic is not None:
+                self.mic.set_device(in_device)
+                for line in self.mic.restart():
+                    self._post_diag(f"[захват] {line}")
+            if self.speaker is not None:
+                self.speaker.set_device(out_device)
+                for line in self.speaker.restart():
+                    self._post_diag(f"[вывод] {line}")
+        except Exception as e:
+            post(self.events, "error",
+                 message=f"смена звукового устройства не удалась: {e}")
+
     async def _diag_loop(self):
-        """Раз в 2 секунды: сторож уснувших потоков и отчёт о состоянии аудио."""
+        """Раз в 2 секунды: сторож потоков и отчёт о состоянии аудио."""
         try:
             while True:
                 await asyncio.sleep(DIAG_INTERVAL)
@@ -99,40 +141,50 @@ class Swarm:
                     continue
                 if self.book.get(self._diag_room) is None:
                     continue  # комната закрыта — диагностика не нужна
-                # сторож: уснувшие потоки переоткрываем
-                for obj, label in ((self.mic, "захвата"), (self.speaker, "вывода")):
-                    if obj is not None and obj.stream_active() is False:
-                        try:
-                            obj.restart()
-                            post(self.events, "text", room_id=self._diag_room,
-                                 peer_id="diag",
-                                 text=f"поток {label} уснул — перезапущен")
-                        except Exception as e:
-                            post(self.events, "error",
-                                 message=f"перезапуск потока {label} не удался: {e}")
+                notes = []
+                # сторож: любой поток, чьё состояние не «активен», переоткрываем
+                for obj, label in ((self.mic, "захват"), (self.speaker, "вывод")):
+                    if obj is not None and obj.stream_active() is not True:
+                        for line in obj.restart():
+                            notes.append(f"[{label}] {line}")
+                # микрофон не поднялся два цикла подряд — переупорядочивание
+                if self.mic is not None and self.mic.stream_active() is not True:
+                    self._mic_fail_streak += 1
+                else:
+                    self._mic_fail_streak = 0
+                if (self._mic_fail_streak >= 2 and self.speaker is not None
+                        and self.speaker.stream_active() is True):
+                    self._mic_fail_streak = 0
+                    notes.append("вывод, похоже, мешает захвату — переупорядочиваю")
+                    self.speaker.stop_stream()
+                    for line in self.mic.restart():
+                        notes.append(f"[захват] {line}")
+                    for line in self.speaker.restart():
+                        notes.append(f"[вывод] {line}")
                 if self.mic is not None:
                     cap, cap_err = self.mic.capture_stats()
                     lvl = self.mic.capture_level()
                     cap_active = self.mic.stream_active()
-                    mic_note = self.mic.last_error
+                    mic_note = self.mic.last_error or self.mic.open_error
+                    mic_restarts = self.mic.restarts
                 else:
-                    cap, cap_err, lvl, cap_active, mic_note = -1, -1, 0.0, None, ""
+                    cap, cap_err, lvl, cap_active = -1, -1, 0.0, None
+                    mic_note, mic_restarts = "", 0
                 if self.speaker is not None:
                     rec, rlvl = self.speaker.stats()
                     out_active = self.speaker.stream_active()
-                    out_note = self.speaker.last_error
+                    out_note = self.speaker.last_error or self.speaker.open_error
                     play_err = self.speaker.play_errors
                 else:
                     rec, rlvl, out_active, out_note, play_err = -1, 0.0, None, "", -1
                 text = (f"диагностика: захват активен {cap_active} · кадров {cap} "
-                        f"(ошибок {cap_err}) · уровень {lvl:.2f} · вывод активен "
-                        f"{out_active} (ошибок вывода {play_err}) · от собеседника "
-                        f"{rec} · громкость {rlvl:.2f}")
-                for note in (mic_note, out_note):
+                        f"(ошибок {cap_err}, перезапусков {mic_restarts}) · уровень "
+                        f"{lvl:.2f} · вывод активен {out_active} (ошибок вывода "
+                        f"{play_err}) · от собеседника {rec} · громкость {rlvl:.2f}")
+                for note in (mic_note, out_note, *notes):
                     if note:
-                        text += f" · ошибка: {note}"
-                post(self.events, "text", room_id=self._diag_room,
-                     peer_id="diag", text=text)
+                        text += f" · {note}"
+                self._post_diag(text)
         except asyncio.CancelledError:
             pass
         except Exception:
