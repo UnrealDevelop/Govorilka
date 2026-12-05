@@ -91,7 +91,7 @@ class Swarm:
             self._diag_task = asyncio.get_running_loop().create_task(self._diag_loop())
 
     async def _diag_loop(self):
-        """Раз в 2 секунды пишет в чат уровень микрофона и счётчик принятых кадров."""
+        """Раз в 2 секунды пишет в чат состояние аудио-конвейера."""
         try:
             while True:
                 await asyncio.sleep(DIAG_INTERVAL)
@@ -99,15 +99,19 @@ class Swarm:
                     continue
                 if self.book.get(self._diag_room) is None:
                     continue  # комната закрыта — диагностика не нужна
-                cap = self.mic.capture_level() if self.mic else -1.0
-                if self.speaker is not None:
-                    rec, lvl = self.speaker.stats()
+                if self.mic is not None:
+                    cap, cap_err = self.mic.capture_stats()
+                    lvl = self.mic.capture_level()
                 else:
-                    rec, lvl = -1, 0.0
+                    cap, cap_err, lvl = -1, -1, 0.0
+                if self.speaker is not None:
+                    rec, rlvl = self.speaker.stats()
+                else:
+                    rec, rlvl = -1, 0.0
                 post(self.events, "text", room_id=self._diag_room,
                      peer_id="diag",
-                     text=(f"диагностика: микрофон {cap:.2f} · "
-                           f"кадров от собеседника {rec} · их громкость {lvl:.2f}"))
+                     text=(f"диагностика: захвачено кадров {cap} (ошибок {cap_err}) · "
+                           f"уровень {lvl:.2f} · от собеседника {rec} · громкость {rlvl:.2f}"))
         except asyncio.CancelledError:
             pass
         except Exception:
