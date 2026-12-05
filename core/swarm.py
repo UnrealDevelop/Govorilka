@@ -167,20 +167,25 @@ class Swarm:
                     cap_active = self.mic.stream_active()
                     mic_note = self.mic.last_error or self.mic.open_error
                     mic_restarts = self.mic.restarts
+                    calls, got = self.mic.recv_stats()
                 else:
                     cap, cap_err, lvl, cap_active = -1, -1, 0.0, None
-                    mic_note, mic_restarts = "", 0
+                    mic_note, mic_restarts, calls, got = "", 0, -1, -1
                 if self.speaker is not None:
                     rec, rlvl = self.speaker.stats()
                     out_active = self.speaker.stream_active()
                     out_note = self.speaker.last_error or self.speaker.open_error
                     play_err = self.speaker.play_errors
+                    attached = self.speaker.attached
                 else:
                     rec, rlvl, out_active, out_note, play_err = -1, 0.0, None, "", -1
+                    attached = False
                 text = (f"диагностика: захват активен {cap_active} · кадров {cap} "
                         f"(ошибок {cap_err}, перезапусков {mic_restarts}) · уровень "
-                        f"{lvl:.2f} · вывод активен {out_active} (ошибок вывода "
-                        f"{play_err}) · от собеседника {rec} · громкость {rlvl:.2f}")
+                        f"{lvl:.2f} · запросов трека {calls} (с кадром {got}) · "
+                        f"трек подключен {attached} · вывод активен {out_active} "
+                        f"(ошибок вывода {play_err}) · от собеседника {rec} · "
+                        f"громкость {rlvl:.2f}")
                 for note in (mic_note, out_note, *notes):
                     if note:
                         text += f" · {note}"
