@@ -10,11 +10,13 @@ UI не знает о WebRTC: шлёт команды в очередь и ра�
   сочетания работали и в русской раскладке.
 """
 
+import asyncio
 import queue
 import threading
 import tkinter as tk
 from tkinter import scrolledtext, ttk
 
+from core.crashlog import guard, log_exception
 from core.events import post
 from core.privacy import PrivacyLevel, ice_servers_for
 from core.rooms import RoomError
@@ -42,7 +44,12 @@ class Logic:
         self.swarm = None
 
     def run_blocking(self):
-        asyncio.run(self._run())
+        try:
+            asyncio.run(self._run())
+        except Exception:
+            log_exception(context="Поток логики остановлен")
+            post(self.events, "error",
+                 message="внутренний сбой: поток логики остановлен")
 
     async def _run(self):
         while True:
@@ -99,8 +106,6 @@ class Logic:
 
 
 def run_app(build_window):
-    import asyncio
-
     commands = queue.Queue()
     events = queue.Queue()
     logic = Logic(commands, events)
@@ -147,14 +152,15 @@ def run_app(build_window):
     host_row1 = ttk.Frame(host_frame)
     host_row1.pack(fill="x", padx=6)
     ttk.Button(host_row1, text="Создать комнату",
-               command=lambda: commands.put({"kind": "create_room"})).pack(side="left")
+               command=guard(lambda: commands.put({"kind": "create_room"}))
+               ).pack(side="left")
 
     def new_invitation():
         if room_ids["host"]:
             commands.put({"kind": "new_invitation", "room_id": room_ids["host"]})
 
     ttk.Button(host_row1, text="Новое приглашение (ещё гостю)",
-               command=new_invitation).pack(side="left", padx=4)
+               command=guard(new_invitation)).pack(side="left", padx=4)
 
     ttk.Label(host_frame, text="Приглашение для гостя:").pack(anchor="w", padx=6, pady=(6, 0))
     inv_row = ttk.Frame(host_frame)
@@ -162,10 +168,10 @@ def run_app(build_window):
     inv_preview = ttk.Entry(inv_row, state="readonly")
     inv_preview.pack(side="left", fill="x", expand=True)
     ttk.Button(inv_row, text="Скопировать приглашение",
-               command=lambda: copy_text(
+               command=guard(lambda: copy_text(
                    ticket_text["value"],
                    note=lambda: host_status.config(
-                       text="приглашение скопировано — отправьте его гостю")),
+                       text="приглашение скопировано — отправьте его гостю"))),
                ).pack(side="left", padx=4)
 
     ttk.Label(host_frame, text="Ответ гостя:").pack(anchor="w", padx=6, pady=(6, 0))
@@ -174,13 +180,14 @@ def run_app(build_window):
     ans_entry = ttk.Entry(ans_row)
     ans_entry.pack(side="left", fill="x", expand=True)
     ttk.Button(ans_row, text="Вставить ответ",
-               command=lambda: paste_into(ans_entry)).pack(side="left", padx=2)
+               command=guard(lambda: paste_into(ans_entry))).pack(side="left", padx=2)
 
     def add_answer():
         commands.put({"kind": "add_answer", "answer": ans_entry.get().strip()})
         ans_entry.delete(0, "end")
 
-    ttk.Button(ans_row, text="Принять ответ", command=add_answer).pack(side="left")
+    ttk.Button(ans_row, text="Принять ответ",
+               command=guard(add_answer)).pack(side="left")
 
     host_chat = scrolledtext.ScrolledText(host_frame, height=10, state="disabled")
     host_chat.pack(fill="both", expand=True, padx=6, pady=4)
@@ -195,7 +202,8 @@ def run_app(build_window):
             commands.put({"kind": "broadcast", "room_id": room_ids["host"], "text": text})
             host_entry.delete(0, "end")
 
-    ttk.Button(host_row2, text="Отправить", command=send_host).pack(side="left", padx=4)
+    ttk.Button(host_row2, text="Отправить",
+               command=guard(send_host)).pack(side="left", padx=4)
     host_entry.bind("<Return>", send_host)
 
     # --- вкладка гостя ---
@@ -207,13 +215,14 @@ def run_app(build_window):
     inv_entry = ttk.Entry(inv_row2)
     inv_entry.pack(side="left", fill="x", expand=True)
     ttk.Button(inv_row2, text="Вставить приглашение",
-               command=lambda: paste_into(inv_entry)).pack(side="left", padx=2)
+               command=guard(lambda: paste_into(inv_entry))).pack(side="left", padx=2)
 
     def connect():
         commands.put({"kind": "accept_invitation",
                       "ticket": inv_entry.get().strip()})
 
-    ttk.Button(inv_row2, text="Подключиться", command=connect).pack(side="left")
+    ttk.Button(inv_row2, text="Подключиться",
+               command=guard(connect)).pack(side="left")
 
     ttk.Label(guest_frame,
               text="Ответ для хоста — верните эту строку хосту:").pack(anchor="w", padx=6, pady=(6, 0))
@@ -222,10 +231,10 @@ def run_app(build_window):
     ans_preview = ttk.Entry(ans_row2, state="readonly")
     ans_preview.pack(side="left", fill="x", expand=True)
     ttk.Button(ans_row2, text="Скопировать ответ",
-               command=lambda: copy_text(
+               command=guard(lambda: copy_text(
                    answer_text["value"],
                    note=lambda: guest_status.config(
-                       text="ответ скопирован — верните эту строку хосту")),
+                       text="ответ скопирован — верните эту строку хосту"))),
                ).pack(side="left", padx=4)
 
     guest_chat = scrolledtext.ScrolledText(guest_frame, height=10, state="disabled")
@@ -241,7 +250,8 @@ def run_app(build_window):
             commands.put({"kind": "broadcast", "room_id": room_ids["guest"], "text": text})
             guest_entry.delete(0, "end")
 
-    ttk.Button(guest_row, text="Отправить", command=send_guest).pack(side="left", padx=4)
+    ttk.Button(guest_row, text="Отправить",
+               command=guard(send_guest)).pack(side="left", padx=4)
     guest_entry.bind("<Return>", send_guest)
 
     def log_chat(chat, line):
