@@ -9,6 +9,7 @@ UI не знает о WebRTC: шлёт команды в очередь и ра�
   Ctrl+C/Ctrl+V/Ctrl+X дублируются по кодам клавиш (Windows), чтобы
   сочетания работали и в русской раскладке.
 """
+
 import asyncio
 import queue
 import threading
@@ -339,6 +340,21 @@ def run_app(build_window):
         for w in (inv_preview, ans_entry, host_chat, host_entry,
                   inv_entry, ans_preview, guest_chat, guest_entry):
             bind_layout_safe(w)
+
+    def on_close():
+        """Закрытие окна: останавливаем звук, затем закрываем окно."""
+        swarm = logic.swarm
+        if swarm is not None:
+            try:
+                if swarm.mic is not None:
+                    swarm.mic.stop()
+                if swarm.speaker is not None:
+                    swarm.speaker.close()
+            except Exception:
+                log_exception(context="Ошибка при остановке звука перед выходом")
+        window.destroy()
+
+    window.protocol("WM_DELETE_WINDOW", on_close)
 
     poll()
     window.mainloop()
