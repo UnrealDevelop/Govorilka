@@ -103,6 +103,8 @@ class MicTrack(AudioStreamTrack):
         self._muted = False
         self._stream = None   # sounddevice.InputStream, открывается в start()
         self.level_last = 0.0  # уровень последнего захваченного кадра
+        self.captured = 0      # сколько колбэков принесли кадры
+        self.capture_errors = 0  # сколько раз PortAudio сообщил о проблеме
 
     # --- чистая часть (без звуковых устройств) ---
 
@@ -133,6 +135,10 @@ class MicTrack(AudioStreamTrack):
         """Пиковый уровень последнего захваченного кадра (0..1)."""
         return self.level_last
 
+    def capture_stats(self):
+        """(сколько колбэков с кадрами, сколько проблем сообщил PortAudio)."""
+        return self.captured, self.capture_errors
+
     # --- звуковая часть ---
 
     def start(self):
@@ -146,6 +152,9 @@ class MicTrack(AudioStreamTrack):
             callback=self._on_audio)
 
     def _on_audio(self, indata, frames, time_info, status):
+        self.captured += 1
+        if status:
+            self.capture_errors += 1
         self.feed(bytes(indata))
 
     def stop(self):
