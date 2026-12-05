@@ -10,24 +10,24 @@
 очередь и отдаёт кадры aiortc. Если очередь переполняется (компьютер
 тормозит), самые старые кадры выбрасываются — задержка не растёт.
 
+Важно: recv() опрашивает очередь циклом с короткой паузой, а не блокирует
+отдельный поток ожидания. Поток с бесконечным ожиданием не дал бы процессу
+завершиться после закрытия окна (Python ждёт такие потоки на выходе) —
+в Диспетчере задач висели бы процессы govorilka.exe.
+
 Модуль не открывает звуковые устройства при импорте: чистая логика
 (форматы, уровни, сведение) тестируется без звука, звук включается
 только вызовом start().
-
-Важно для сборки: numpy импортируется на верхнем уровне ДОСТУПНОГО модуля
-затемнённо sounddevice'ом. PyInstaller анализирует только статические
-импорты и не видит эту связку — без явного импорта exe падает с
-"No module named 'numpy'" при первом открытии звука.
 """
 
 import asyncio
 import queue as _queue
 import sys
 from array import array
-from concurrent.futures import ThreadPoolExecutor
 
 import av
-import numpy  # noqa: F401 — см. «Важно для сборки» выше
+import numpy  # noqa: F401 — PyInstaller не видит связку sounddevice→numpy,
+              # без явного импорта exe падает с "No module named 'numpy'"
 from aiortc.mediastreams import AudioStreamTrack, MediaStreamError
 
 SAMPLE_RATE = 48000
@@ -37,7 +37,8 @@ FRAME_BYTES = SAMPLES_PER_FRAME * 2   # int16 = 2 байта на сэмпл
 # Сколько кадров может лежать в очереди: 25 кадров = 0,5 секунды.
 QUEUE_LIMIT = 25
 
-_EXECUTOR = ThreadPoolExecutor(max_workers=1)
+# Пауза опроса очереди в recv(): кадр приходит каждые 20 мс, 5 мс — с запасом.
+POLL_SECONDS = 0.005
 
 
 def silence() -> bytes:
@@ -148,11 +149,16 @@ class MicTrack(AudioStreamTrack):
                 self._stream = None
 
     async def recv(self):
-        # recv блокируется до появления кадра из очереди захвата.
-        # Если захват не запущен, отправитель просто ждёт — это нормально.
-        loop = asyncio.get_running_loop()
-        data = await loop.run_in_executor(_EXECUTOR, self._frames.get)
-        return make_frame(pad_frame(data))
+        # Опрос очереди с короткой паузой: кадр приходит каждые 20 мс,
+        # задержка незаметна. Блокирующее ожидание в отдельном потоке
+        # запрещено — см. докстринг модуля.
+        while True:
+            try:
+                data = self._frames.get_nowait()
+            except _queue.Empty:
+                await asyncio.sleep(POLL_SECONDS)
+                continue
+            return make_frame(pad_frame(data))
 
 
 class Speaker:
