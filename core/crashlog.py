@@ -36,15 +36,15 @@ def log_exception(exc_info=None, context=""):
 
 def _show_message(path):
     try:
-        from PySide6.QtWidgets import QMessageBox
-    except ImportError:
-        try:
-            from PyQt5.QtWidgets import QMessageBox
-        except ImportError:
-            return
-    try:
-        QMessageBox.warning(None, "Ошибка",
-                            f"Произошла ошибка. Подробности записаны в файл:\n{path}")
+        import tkinter as tk
+        from tkinter import messagebox
+
+        root = tk.Tk()
+        root.withdraw()
+        messagebox.showwarning(
+            "Govorilka",
+            "Произошла ошибка. Подробности записаны в файл:\n" + path)
+        root.destroy()
     except Exception:
         pass
 
