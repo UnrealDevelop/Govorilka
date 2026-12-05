@@ -8,6 +8,7 @@ UI не знает о WebRTC: шлёт команды в очередь и ра�
 - Кнопки копирования/вставки работают в любой раскладке. Дополнительно
   Ctrl+C/Ctrl+V/Ctrl+X дублируются по кодам клавиш (Windows), чтобы
   сочетания работали и в русской раскладке.
+- Выбор микрофона и динамиков — общий для программы, над вкладками.
 """
 
 import asyncio
@@ -42,6 +43,8 @@ class Logic:
         self.events = events
         self.level = DEFAULT_LEVEL
         self.swarm = None
+        self.in_device = None    # выбор микрофона до создания Swarm
+        self.out_device = None   # выбор динамиков до создания Swarm
 
     def run_blocking(self):
         try:
@@ -62,7 +65,9 @@ class Logic:
 
     def _ensure(self):
         if self.swarm is None:
-            self.swarm = Swarm(ice_servers_for(self.level), self.events)
+            self.swarm = Swarm(ice_servers_for(self.level), self.events,
+                               in_device=self.in_device,
+                               out_device=self.out_device)
         return self.swarm
 
     async def _handle(self, cmd):
@@ -99,6 +104,15 @@ class Logic:
                 if self.swarm is None:
                     raise RoomError("нет активной комнаты")
                 self.swarm.broadcast(cmd["room_id"], cmd["text"])
+            elif kind == "list_devices":
+                from core.media import list_devices
+                inputs, outputs = list_devices()
+                post(self.events, "devices", inputs=inputs, outputs=outputs)
+            elif kind == "set_devices":
+                self.in_device = cmd.get("in_device")
+                self.out_device = cmd.get("out_device")
+                if self.swarm is not None:
+                    self.swarm.set_devices(self.in_device, self.out_device)
             else:
                 post(self.events, "error", message=f"неизвестная команда: {kind}")
         except (RoomError, ValueError) as e:
@@ -157,6 +171,27 @@ def run_app(build_window):
         label = "Включить микрофон" if mute_state["muted"] else "Выключить микрофон"
         for btn in mute_buttons:
             btn.config(text=label)
+
+    # --- выбор устройств: общий для программы, над вкладками ---
+    device_frame = ttk.Frame(window)
+    device_frame.pack(fill="x", padx=6, pady=2)
+    ttk.Label(device_frame, text="Микрофон:").pack(side="left")
+    mic_box = ttk.Combobox(device_frame, state="readonly", width=42)
+    mic_box.pack(side="left", padx=4)
+    ttk.Label(device_frame, text="Динамики:").pack(side="left", padx=(10, 0))
+    spk_box = ttk.Combobox(device_frame, state="readonly", width=42)
+    spk_box.pack(side="left", padx=4)
+
+    device_index = {"in": {"По умолчанию": None}, "out": {"По умолчанию": None}}
+
+    def apply_devices(_event=None):
+        commands.put({"kind": "set_devices",
+                      "in_device": device_index["in"].get(mic_box.get()),
+                      "out_device": device_index["out"].get(spk_box.get())})
+
+    mic_box.bind("<<ComboboxSelected>>", apply_devices)
+    spk_box.bind("<<ComboboxSelected>>", apply_devices)
+    commands.put({"kind": "list_devices"})  # заполнить списки при старте
 
     # --- вкладка хоста ---
     host_status = ttk.Label(host_frame, text="комната не создана")
@@ -316,6 +351,14 @@ def run_app(build_window):
                     chat = chats.get(ev["room_id"])
                     if chat:
                         log_chat(chat, f"[{ev['peer_id']}] {ev['text']}")
+                elif k == "devices":
+                    for side, box, items in (("in", mic_box, ev["inputs"]),
+                                             ("out", spk_box, ev["outputs"])):
+                        device_index[side] = {"По умолчанию": None}
+                        device_index[side].update({n: i for i, n in items})
+                        box["values"] = ["По умолчанию"] + [n for _, n in items]
+                        if box.get() == "":
+                            box.set("По умолчанию")
                 elif k == "error":
                     log_chat(host_chat, f"ОШИБКА: {ev['message']}")
                     log_chat(guest_chat, f"ОШИБКА: {ev['message']}")
