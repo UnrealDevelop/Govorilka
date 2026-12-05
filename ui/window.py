@@ -1,4 +1,4 @@
-"""Минимальный UI этапа 1 (tkinter; на этапе 3 заменяется на PySide6).
+"""Минимальный UI этапа 1-2 (tkinter; на этапе 3 заменяется на PySide6).
 
 UI не знает о WebRTC: шлёт команды в очередь и разбирает события.
 
@@ -10,7 +10,6 @@ UI не знает о WebRTC: шлёт команды в очередь и ра�
   сочетания работали и в русской раскладке.
 """
 
-import asyncio
 import queue
 import threading
 import tkinter as tk
@@ -92,6 +91,9 @@ class Logic:
                     room_id = t["room_id"]
                 answer = await swarm.accept_invitation(cmd["ticket"])
                 post(self.events, "answer_ticket", room_id=room_id, answer=answer)
+            elif kind == "mute":
+                if self.swarm is not None:
+                    self.swarm.set_muted(cmd["muted"])
             elif kind == "broadcast":
                 if self.swarm is None:
                     raise RoomError("нет активной комнаты")
@@ -119,6 +121,8 @@ def run_app(build_window):
     chats = {}  # room_id -> виджет чата
     ticket_text = {"value": ""}   # полное приглашение хоста
     answer_text = {"value": ""}   # полный ответ гостя
+    mute_state = {"muted": False}
+    mute_buttons = []
 
     host_frame = ttk.Frame(nb)
     guest_frame = ttk.Frame(nb)
@@ -146,6 +150,13 @@ def run_app(build_window):
         widget.insert(0, preview(text))
         widget.config(state="readonly")
 
+    def toggle_mute():
+        mute_state["muted"] = not mute_state["muted"]
+        commands.put({"kind": "mute", "muted": mute_state["muted"]})
+        label = "Включить микрофон" if mute_state["muted"] else "Выключить микрофон"
+        for btn in mute_buttons:
+            btn.config(text=label)
+
     # --- вкладка хоста ---
     host_status = ttk.Label(host_frame, text="комната не создана")
     host_status.pack(anchor="w", padx=6, pady=2)
@@ -161,6 +172,11 @@ def run_app(build_window):
 
     ttk.Button(host_row1, text="Новое приглашение (ещё гостю)",
                command=guard(new_invitation)).pack(side="left", padx=4)
+
+    mute_btn_host = ttk.Button(host_frame, text="Выключить микрофон",
+                               command=guard(toggle_mute))
+    mute_btn_host.pack(anchor="w", padx=6, pady=2)
+    mute_buttons.append(mute_btn_host)
 
     ttk.Label(host_frame, text="Приглашение для гостя:").pack(anchor="w", padx=6, pady=(6, 0))
     inv_row = ttk.Frame(host_frame)
@@ -209,6 +225,11 @@ def run_app(build_window):
     # --- вкладка гостя ---
     guest_status = ttk.Label(guest_frame, text="приглашение не получено")
     guest_status.pack(anchor="w", padx=6, pady=2)
+    mute_btn_guest = ttk.Button(guest_frame, text="Выключить микрофон",
+                                command=guard(toggle_mute))
+    mute_btn_guest.pack(anchor="w", padx=6, pady=2)
+    mute_buttons.append(mute_btn_guest)
+
     ttk.Label(guest_frame, text="Приглашение хоста:").pack(anchor="w", padx=6)
     inv_row2 = ttk.Frame(guest_frame)
     inv_row2.pack(fill="x", padx=6)
