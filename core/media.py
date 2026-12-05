@@ -106,7 +106,7 @@ def downmix_to_mono(data: bytes, channels: int) -> bytes:
     return out.tobytes()
 
 
-def make_frame(data: bytes, pts: int | None = None) -> av.AudioFrame:
+def make_frame(data: bytes, pts=None) -> av.AudioFrame:
     """Собирает av.AudioFrame (s16, mono, 48 кГц, 960 сэмплов) из PCM-байтов.
 
     pts — временная метка кадра в сэмплах (обязательна для aiortc: без неё
